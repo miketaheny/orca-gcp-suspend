@@ -326,7 +326,7 @@ def check_inhibit(inhibit_file: Path, now: float) -> Dict[str, Any]:
 # --- Check 2: Orca sessions, coding agents, builds, and orca-terminal-host children ---
 
 def _read_proc_table(proc_root: Path) -> Dict[int, Dict[str, Any]]:
-    """Read pid -> {pid, ppid, comm, cmdline} from /proc."""
+    """Read pid -> {pid, ppid, comm, cmdline, argv0} from /proc."""
     procs: Dict[int, Dict[str, Any]] = {}
     if not proc_root.is_dir():
         return procs
@@ -342,6 +342,7 @@ def _read_proc_table(proc_root: Path) -> Dict[int, Dict[str, Any]]:
         comm = ""
         ppid = 0
         cmdline = ""
+        argv0 = ""
 
         try:
             stat_text = (entry / "stat").read_text(encoding="utf-8", errors="replace")
@@ -359,14 +360,22 @@ def _read_proc_table(proc_root: Path) -> Dict[int, Dict[str, Any]]:
             raw_cmd = (entry / "cmdline").read_bytes()
             if raw_cmd:
                 parts = [p.decode("utf-8", errors="replace") for p in raw_cmd.split(b"\x00") if p]
-                cmdline = " ".join(parts)
+                if parts:
+                    argv0 = parts[0]
+                    cmdline = " ".join(parts)
         except OSError:
             pass
 
-        if not comm and cmdline:
-            comm = os.path.basename(cmdline.split()[0])
+        if not comm and (argv0 or cmdline):
+            comm = os.path.basename(argv0 or cmdline.split()[0])
         if comm or cmdline:
-            procs[pid] = {"pid": pid, "ppid": ppid, "comm": comm, "cmdline": cmdline}
+            procs[pid] = {
+                "pid": pid,
+                "ppid": ppid,
+                "comm": comm,
+                "cmdline": cmdline,
+                "argv0": argv0,
+            }
     return procs
 
 
@@ -385,6 +394,21 @@ def _compile_patterns(pattern_csv: str) -> List[Tuple[str, re.Pattern]]:
 
 def _normalize_shell_name(name: str) -> str:
     return os.path.basename(name).lstrip("-").lower()
+
+
+def _is_orca_terminal_host(proc: Mapping[str, Any]) -> bool:
+    """Return True only when the process itself is the orca-terminal-host executable."""
+    argv0 = str(proc.get("argv0") or "").strip()
+    if not argv0:
+        cmdline = str(proc.get("cmdline") or "").strip()
+        if cmdline:
+            argv0 = cmdline.split()[0]
+
+    if argv0:
+        return os.path.basename(argv0) == "orca-terminal-host"
+
+    comm = os.path.basename(str(proc.get("comm") or "").strip())
+    return comm in ("orca-terminal-host", "orca-terminal-h")
 
 
 def _is_grep_or_self(proc: Mapping[str, Any], own_pid: int) -> bool:
@@ -474,10 +498,10 @@ def check_processes_and_orca(cfg: WatchdogConfig, probes: SystemProbes) -> Dict[
     terminal_hosts: List[int] = []
     for pid, proc in procs.items():
         children_map.setdefault(proc["ppid"], []).append(pid)
-        if "orca-terminal-host" in proc["comm"] or "orca-terminal-host" in proc["cmdline"]:
+        if _is_orca_terminal_host(proc):
             terminal_hosts.append(pid)
 
-    visited: Set[int] = set()
+    visited: Set[int] = set(terminal_hosts)
     stack = list(terminal_hosts)
     terminal_active: List[str] = []
     while stack:

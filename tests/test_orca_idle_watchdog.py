@@ -10,7 +10,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WATCHDOG_SCRIPT = REPO_ROOT / "bin" / "orca-idle-watchdog"
@@ -66,11 +66,13 @@ class FakeEnvFixture:
         (stats / "rx_bytes").write_text(f"{rx}\n", encoding="utf-8")
         (stats / "tx_bytes").write_text(f"{tx}\n", encoding="utf-8")
 
-    def add_proc(self, pid: int, ppid: int, comm: str, cmdline: str) -> None:
+    def add_proc(self, pid: int, ppid: int, comm: str, cmdline: Union[str, Sequence[str]]) -> None:
         pdir = self.proc_root / str(pid)
         pdir.mkdir(parents=True, exist_ok=True)
         (pdir / "stat").write_text(f"{pid} ({comm}) S {ppid} 1 1 0 -1 0\n", encoding="utf-8")
-        (pdir / "cmdline").write_bytes("\x00".join(cmdline.split()).encode("utf-8") + b"\x00")
+        parts = cmdline.split() if isinstance(cmdline, str) else list(cmdline)
+        raw = ("\x00".join(parts).encode("utf-8") + b"\x00") if parts else b""
+        (pdir / "cmdline").write_bytes(raw)
 
     def add_pts(self, num: int, age_seconds: float) -> None:
         pts_file = self.dev_root / "pts" / str(num)
@@ -182,6 +184,132 @@ class TestWatchdogSignals(unittest.TestCase):
         report, _ = WD.evaluate_idle(cfg, state, probes=self.fx.probes())
         self.assertTrue(report["active"])
         self.assertTrue(any("orca_pty:python3" in r for r in report["reasons"]))
+
+    def test_is_orca_terminal_host_helper_cases(self) -> None:
+        # Real binary with Linux 15-char truncated comm
+        self.assertTrue(
+            WD._is_orca_terminal_host(
+                {
+                    "pid": 2000,
+                    "ppid": 1,
+                    "comm": "orca-terminal-h",
+                    "argv0": "/home/devuser/.local/share/orca-server/1.4.312/bin/orca-terminal-host",
+                    "cmdline": "/home/devuser/.local/share/orca-server/1.4.312/bin/orca-terminal-host --listen /run/user/1000/pty-host.sock",
+                }
+            )
+        )
+        # Backward-compatible proc dict without argv0 key
+        self.assertTrue(
+            WD._is_orca_terminal_host(
+                {
+                    "pid": 2001,
+                    "ppid": 1,
+                    "comm": "orca-terminal-h",
+                    "cmdline": "/usr/local/bin/orca-terminal-host --listen /tmp/sock",
+                }
+            )
+        )
+        # Empty/unreadable cmdline falls back to exact comm or 15-char truncated comm
+        self.assertTrue(
+            WD._is_orca_terminal_host({"pid": 2002, "ppid": 1, "comm": "orca-terminal-h", "cmdline": ""})
+        )
+        self.assertTrue(
+            WD._is_orca_terminal_host({"pid": 2003, "ppid": 1, "comm": "orca-terminal-host", "cmdline": ""})
+        )
+        # Path containing spaces works via preserved argv0
+        self.assertTrue(
+            WD._is_orca_terminal_host(
+                {
+                    "pid": 2004,
+                    "ppid": 1,
+                    "comm": "orca-terminal-h",
+                    "argv0": "/opt/orca server/bin/orca-terminal-host",
+                    "cmdline": "/opt/orca server/bin/orca-terminal-host --listen /tmp/sock",
+                }
+            )
+        )
+        # Shell running scope-watch script mentioning orca-terminal-host must be False
+        self.assertFalse(
+            WD._is_orca_terminal_host(
+                {
+                    "pid": 1878,
+                    "ppid": 1800,
+                    "comm": "sh",
+                    "argv0": "/bin/sh",
+                    "cmdline": '/bin/sh -c case "$host_scope" in orca-terminal-host-*.scope) systemctl --user --no-block stop "$host_scope" ;; esac orca-daemon-scope-watch',
+                }
+            )
+        )
+        # Shell without argv0 key must still be False
+        self.assertFalse(
+            WD._is_orca_terminal_host(
+                {
+                    "pid": 1878,
+                    "ppid": 1800,
+                    "comm": "bash",
+                    "cmdline": "bash -c echo orca-terminal-host-*.scope",
+                }
+            )
+        )
+
+    def test_daemon_scope_watch_cat_does_not_false_positive_orca_pty(self) -> None:
+        cfg = self.fx.config()
+        state = {
+            "last_tick_ts": self.fx.now - 60,
+            "last_active_ts": self.fx.now - 500,
+            "dev_sockets": {},
+            "tailscale_bytes": 1000,
+        }
+
+        # Exact idle Orca Server daemon tree:
+        # daemon-entry.js -> sh -c (... orca-terminal-host-*.scope ... orca-daemon-scope-watch) -> cat
+        # plus a real idle orca-terminal-host binary (comm truncated to 15 chars by Linux kernel)
+        self.fx.add_proc(
+            1800,
+            1,
+            "node",
+            ["node", "/home/devuser/.local/share/orca-server/1.4.312/daemon-entry.js", "--port", "6768"],
+        )
+        self.fx.add_proc(
+            1878,
+            1800,
+            "sh",
+            [
+                "/bin/sh",
+                "-c",
+                'cat >/dev/null; case "$host_scope" in orca-terminal-host-*.scope) systemctl --user --no-block stop "$host_scope" ;; esac # orca-daemon-scope-watch pty-host-v1.owner',
+            ],
+        )
+        self.fx.add_proc(1879, 1878, "cat", ["cat"])
+        self.fx.add_proc(
+            1900,
+            1,
+            "orca-terminal-h",
+            [
+                "/home/devuser/.local/share/orca-server/1.4.312/bin/orca-terminal-host",
+                "--listen",
+                "/run/user/1000/orca-pty-host.sock",
+            ],
+        )
+
+        # Idle daemon + scope-watch cat + idle orca-terminal-host (no active child) => IDLE
+        report, _ = WD.evaluate_idle(cfg, state, probes=self.fx.probes())
+        self.assertFalse(report["active"])
+        self.assertEqual(report["reasons"], [])
+        self.assertEqual(report["signals"]["processes"]["orcaTerminalChildren"], [])
+
+        # Idle bare login shell under real orca-terminal-host => still IDLE
+        self.fx.add_proc(1901, 1900, "bash", ["-bash"])
+        report_shell, _ = WD.evaluate_idle(cfg, state, probes=self.fx.probes())
+        self.assertFalse(report_shell["active"])
+        self.assertEqual(report_shell["signals"]["processes"]["orcaTerminalChildren"], [])
+
+        # Real non-shell child under real orca-terminal-host => ACTIVE with orca_pty:...
+        self.fx.add_proc(1902, 1901, "npm", ["npm", "run", "dev"])
+        report_active, _ = WD.evaluate_idle(cfg, state, probes=self.fx.probes())
+        self.assertTrue(report_active["active"])
+        self.assertIn("orca_pty:npm(pid=1902)", report_active["signals"]["processes"]["orcaTerminalChildren"])
+        self.assertTrue(any("orca_pty:npm(pid=1902)" in r for r in report_active["reasons"]))
 
     def test_orca_cli_running_turn_detection(self) -> None:
         cfg = self.fx.config()
