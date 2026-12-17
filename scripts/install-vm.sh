@@ -50,6 +50,7 @@ install -d -m 0755 "${BIN_DIR}"
 install -m 0755 "${REPO_ROOT}/bin/orca-gcp-power" "${BIN_DIR}/orca-gcp-power"
 install -m 0755 "${REPO_ROOT}/bin/orca-idle-watchdog" "${BIN_DIR}/orca-idle-watchdog"
 install -m 0755 "${REPO_ROOT}/bin/orca-suspend-inhibit" "${BIN_DIR}/orca-suspend-inhibit"
+install -m 0755 "${REPO_ROOT}/bin/orca-gcp-network-resume" "${BIN_DIR}/orca-gcp-network-resume"
 
 echo "==> Preparing config, state, and runtime directories..."
 install -d -m 0750 "${CONFIG_DIR}"
@@ -63,18 +64,20 @@ else
   echo "Preserving existing ${CONFIG_DIR}/config.env."
 fi
 
-echo "==> Installing systemd service and timer to ${SYSTEMD_DIR}..."
+echo "==> Installing systemd services and timer to ${SYSTEMD_DIR}..."
 install -m 0644 "${REPO_ROOT}/systemd/orca-idle-watchdog.service" "${SYSTEMD_DIR}/orca-idle-watchdog.service"
 install -m 0644 "${REPO_ROOT}/systemd/orca-idle-watchdog.timer" "${SYSTEMD_DIR}/orca-idle-watchdog.timer"
+install -m 0644 "${REPO_ROOT}/systemd/orca-gcp-network-resume.service" "${SYSTEMD_DIR}/orca-gcp-network-resume.service"
 
 if command -v systemctl >/dev/null 2>&1; then
   systemctl daemon-reload
   if [[ "${ENABLE_TIMER}" == "true" ]]; then
-    echo "==> Enabling and starting orca-idle-watchdog.timer..."
+    echo "==> Enabling orca-idle-watchdog.timer and orca-gcp-network-resume.service..."
     systemctl enable --now orca-idle-watchdog.timer
+    systemctl enable orca-gcp-network-resume.service
   fi
 else
-  echo "Warning: systemctl not found; skipped daemon-reload and timer enable."
+  echo "Warning: systemctl not found; skipped daemon-reload and unit enable."
 fi
 
 cat <<EOF

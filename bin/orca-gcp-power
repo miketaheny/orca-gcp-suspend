@@ -31,6 +31,7 @@ COMPUTE_API_BASE = "https://compute.googleapis.com/compute/v1"
 DEFAULT_ORCA_PORT = 6768
 DEFAULT_SSH_PORT = 22
 DEFAULT_WAKE_TIMEOUT_SECONDS = 120
+DEFAULT_OPERATION_TIMEOUT_SECONDS = 240
 DEFAULT_POLL_INTERVAL_SECONDS = 2.0
 FAST_CONNECT_TIMEOUT_SECONDS = 2.0
 
@@ -65,6 +66,7 @@ class PowerConfig:
     orca_port: int = DEFAULT_ORCA_PORT
     ssh_port: int = DEFAULT_SSH_PORT
     wake_timeout_seconds: int = DEFAULT_WAKE_TIMEOUT_SECONDS
+    operation_timeout_seconds: int = DEFAULT_OPERATION_TIMEOUT_SECONDS
     config_path: Optional[str] = None
 
 
@@ -161,6 +163,7 @@ def load_config(
         "ORCA_PORT",
         "SSH_PORT",
         "WAKE_TIMEOUT_SECONDS",
+        "OPERATION_TIMEOUT_SECONDS",
     )
     for key in keys:
         if key in env_map and env_map[key] != "":
@@ -189,6 +192,12 @@ def load_config(
             "WAKE_TIMEOUT_SECONDS",
             merged.get("WAKE_TIMEOUT_SECONDS", "").strip(),
             DEFAULT_WAKE_TIMEOUT_SECONDS,
+            1,
+        ),
+        operation_timeout_seconds=_parse_int(
+            "OPERATION_TIMEOUT_SECONDS",
+            merged.get("OPERATION_TIMEOUT_SECONDS", "").strip(),
+            DEFAULT_OPERATION_TIMEOUT_SECONDS,
             1,
         ),
         config_path=str(cfg_path) if cfg_path else None,
@@ -387,13 +396,23 @@ class ComputeClient:
         body = b"" if method == "POST" else None
         if method == "POST":
             headers["Content-Length"] = "0"
-        _, resp_bytes = self._http_request(
-            url=url,
-            method=method,
-            headers=headers,
-            body=body,
-            timeout=30.0,
-        )
+        try:
+            _, resp_bytes = self._http_request(
+                url=url,
+                method=method,
+                headers=headers,
+                body=body,
+                timeout=30.0,
+            )
+        except GcpApiError as exc:
+            if "ZONE_RESOURCE_POOL_EXHAUSTED" in str(exc):
+                raise GcpApiError(
+                    f"GCP zone '{self.config.gcp_zone}' currently lacks capacity for instance "
+                    f"'{self.config.gcp_instance}' ({exc}). "
+                    "Retry shortly, or consider moving the VM to another zone or switching machine series.",
+                    status_code=exc.status_code,
+                ) from exc
+            raise
         if not resp_bytes:
             return {}
         try:
@@ -422,10 +441,30 @@ class ComputeClient:
     def get_zone_operation(self, op_name: str) -> Dict[str, Any]:
         return self._api_json("GET", self._operation_url(op_name))
 
+    def _format_operation_error(self, op_name: str, error_obj: Mapping[str, Any]) -> str:
+        errors = error_obj.get("errors", []) if isinstance(error_obj, Mapping) else []
+        detail = "; ".join(
+            f"{e.get('code', 'ERROR')}: {e.get('message', '')}" for e in errors
+        ) or str(error_obj)
+
+        is_zone_exhausted = any(
+            str(e.get("code", "")).startswith("ZONE_RESOURCE_POOL_EXHAUSTED")
+            or "ZONE_RESOURCE_POOL_EXHAUSTED" in str(e.get("message", ""))
+            for e in errors
+        ) or "ZONE_RESOURCE_POOL_EXHAUSTED" in detail
+
+        if is_zone_exhausted:
+            return (
+                f"GCP zone '{self.config.gcp_zone}' currently lacks capacity for instance "
+                f"'{self.config.gcp_instance}' ({detail}). "
+                "Retry shortly, or consider moving the VM to another zone or switching machine series."
+            )
+        return f"GCP operation {op_name} failed: {detail}"
+
     def wait_operation(
         self,
         op_name: str,
-        timeout_seconds: float = DEFAULT_WAKE_TIMEOUT_SECONDS,
+        timeout_seconds: float = DEFAULT_OPERATION_TIMEOUT_SECONDS,
         poll_interval: float = DEFAULT_POLL_INTERVAL_SECONDS,
     ) -> Dict[str, Any]:
         deadline = self._time_fn() + timeout_seconds
@@ -433,15 +472,13 @@ class ComputeClient:
             op = self.get_zone_operation(op_name)
             if op.get("status") == "DONE":
                 if op.get("error"):
-                    errors = op["error"].get("errors", [])
-                    detail = "; ".join(
-                        f"{e.get('code', 'ERROR')}: {e.get('message', '')}" for e in errors
-                    ) or str(op["error"])
-                    raise GcpApiError(f"GCP operation {op_name} failed: {detail}")
+                    raise GcpApiError(self._format_operation_error(op_name, op["error"]))
                 return op
             remaining = deadline - self._time_fn()
             if remaining <= 0:
-                raise PowerError(f"Timed out waiting for GCP operation {op_name}")
+                raise PowerError(
+                    f"Timed out waiting for GCP operation {op_name} after {int(timeout_seconds)}s"
+                )
             self._sleep_fn(min(poll_interval, remaining))
 
 
@@ -498,14 +535,14 @@ def do_suspend(
     if status == "SUSPENDING":
         print(f"Instance {client.config.gcp_instance} is already SUSPENDING.", file=log)
         if wait:
-            return _wait_until_status(client, {"SUSPENDED"}, client.config.wake_timeout_seconds)
+            return _wait_until_status(client, {"SUSPENDED"}, client.config.operation_timeout_seconds)
         return status
 
     op = client.suspend_instance()
     op_name = str(op.get("name", ""))
     print(f"Suspending {client.config.gcp_instance} (operation: {op_name})...", file=log)
     if wait and op_name:
-        client.wait_operation(op_name, timeout_seconds=client.config.wake_timeout_seconds)
+        client.wait_operation(op_name, timeout_seconds=client.config.operation_timeout_seconds)
         print(f"Instance {client.config.gcp_instance} is now SUSPENDED.", file=log)
         return "SUSPENDED"
     return "SUSPENDING"
@@ -530,7 +567,7 @@ def do_resume(
     op_name = str(op.get("name", ""))
     print(f"Resuming {client.config.gcp_instance} (operation: {op_name})...", file=log)
     if wait and op_name:
-        client.wait_operation(op_name, timeout_seconds=client.config.wake_timeout_seconds)
+        client.wait_operation(op_name, timeout_seconds=client.config.operation_timeout_seconds)
         print(f"Instance {client.config.gcp_instance} is now RUNNING.", file=log)
         return "RUNNING"
     return "RESUMING"
@@ -554,7 +591,7 @@ def do_start(
     op_name = str(op.get("name", ""))
     print(f"Starting {client.config.gcp_instance} (operation: {op_name})...", file=log)
     if wait and op_name:
-        client.wait_operation(op_name, timeout_seconds=client.config.wake_timeout_seconds)
+        client.wait_operation(op_name, timeout_seconds=client.config.operation_timeout_seconds)
         print(f"Instance {client.config.gcp_instance} is now RUNNING.", file=log)
         return "RUNNING"
     return "STARTING"
@@ -574,7 +611,7 @@ def do_stop(
     op_name = str(op.get("name", ""))
     print(f"Stopping {client.config.gcp_instance} (operation: {op_name})...", file=log)
     if wait and op_name:
-        client.wait_operation(op_name, timeout_seconds=client.config.wake_timeout_seconds)
+        client.wait_operation(op_name, timeout_seconds=client.config.operation_timeout_seconds)
         print(f"Instance {client.config.gcp_instance} is now TERMINATED.", file=log)
         return "TERMINATED"
     return "STOPPING"

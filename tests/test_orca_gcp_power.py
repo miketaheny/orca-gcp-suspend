@@ -85,6 +85,29 @@ class TestConfigLoading(unittest.TestCase):
             self.assertEqual(cfg.orca_port, 7000)
             self.assertEqual(cfg.ssh_port, 22)
             self.assertEqual(cfg.wake_timeout_seconds, 90)
+            self.assertEqual(cfg.operation_timeout_seconds, 240)
+
+    def test_operation_timeout_seconds_from_config_and_env_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.env"
+            cfg_path.write_text(
+                "GCP_PROJECT=my-gcp-project\n"
+                "GCP_ZONE=us-central1-a\n"
+                "GCP_INSTANCE=dev-vm\n"
+                "GCP_SA_KEY_FILE=/tmp/key.json\n"
+                "WAKE_TIMEOUT_SECONDS=90\n"
+                "OPERATION_TIMEOUT_SECONDS=300\n",
+                encoding="utf-8",
+            )
+            cfg = POWER.load_config(explicit_path=str(cfg_path), env={})
+            self.assertEqual(cfg.wake_timeout_seconds, 90)
+            self.assertEqual(cfg.operation_timeout_seconds, 300)
+
+            cfg_env = POWER.load_config(
+                explicit_path=str(cfg_path),
+                env={"OPERATION_TIMEOUT_SECONDS": "360"},
+            )
+            self.assertEqual(cfg_env.operation_timeout_seconds, 360)
 
     def test_missing_required_config_raises(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -112,6 +135,7 @@ class TestConfigLoading(unittest.TestCase):
             self.assertEqual(cfg.orca_port, 6768)
             self.assertEqual(cfg.ssh_port, 22)
             self.assertEqual(cfg.wake_timeout_seconds, 120)
+            self.assertEqual(cfg.operation_timeout_seconds, 240)
 
 
 class TestJwtAndOpensslSigning(unittest.TestCase):
@@ -394,6 +418,83 @@ class TestComputeStateMachine(unittest.TestCase):
         self.assertEqual(a3.host, "100.64.0.10")
         self.assertEqual(a3.port, 22)
         self.assertEqual(a3.config, "/tmp/c.env")
+
+    def test_suspend_uses_operation_timeout_separately_from_wake_timeout(self) -> None:
+        # Simulate a 32+ GiB VM suspend taking ~160s (> WAKE_TIMEOUT_SECONDS=60, < OPERATION_TIMEOUT_SECONDS=240)
+        self.config.wake_timeout_seconds = 60
+        self.config.operation_timeout_seconds = 240
+        clock = FakeClock()
+        polls = {"count": 0}
+
+        def slow_suspend_http(url, method="GET", headers=None, body=None, timeout=30.0):
+            if url == "https://oauth2.googleapis.com/token":
+                return 200, json.dumps({"access_token": "tok", "expires_in": 3600}).encode("utf-8")
+            if method == "GET" and url.endswith("/instances/dev-vm"):
+                return 200, json.dumps({"name": "dev-vm", "status": "RUNNING"}).encode("utf-8")
+            if method == "POST" and url.endswith("/instances/dev-vm/suspend"):
+                return 200, json.dumps({"name": "op-slow-suspend", "status": "RUNNING"}).encode("utf-8")
+            if method == "GET" and url.endswith("/operations/op-slow-suspend"):
+                polls["count"] += 1
+                # Finish after 80 polls * 2s = 160s
+                status = "DONE" if polls["count"] >= 80 else "RUNNING"
+                return 200, json.dumps({"name": "op-slow-suspend", "status": status}).encode("utf-8")
+            raise AssertionError(f"Unexpected request: {method} {url}")
+
+        client = POWER.ComputeClient(
+            config=self.config,
+            http_request=slow_suspend_http,
+            signer=lambda data, key: b"sig",
+            time_fn=clock.time,
+            sleep_fn=clock.sleep,
+        )
+        res = POWER.do_suspend(client, wait=True, log=io.StringIO())
+        self.assertEqual(res, "SUSPENDED")
+        self.assertGreaterEqual(sum(clock.slept), 150)
+
+    def test_zone_resource_pool_exhausted_error_formatting(self) -> None:
+        for code in ("ZONE_RESOURCE_POOL_EXHAUSTED", "ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"):
+            clock = FakeClock()
+
+            def exhausted_http(url, method="GET", headers=None, body=None, timeout=30.0):
+                if url == "https://oauth2.googleapis.com/token":
+                    return 200, json.dumps({"access_token": "tok", "expires_in": 3600}).encode("utf-8")
+                if method == "GET" and url.endswith("/instances/dev-vm"):
+                    return 200, json.dumps({"name": "dev-vm", "status": "SUSPENDED"}).encode("utf-8")
+                if method == "POST" and url.endswith("/instances/dev-vm/resume"):
+                    return 200, json.dumps({"name": "op-resume-fail", "status": "RUNNING"}).encode("utf-8")
+                if method == "GET" and url.endswith("/operations/op-resume-fail"):
+                    return 200, json.dumps(
+                        {
+                            "name": "op-resume-fail",
+                            "status": "DONE",
+                            "error": {
+                                "errors": [
+                                    {
+                                        "code": code,
+                                        "message": "The zone 'projects/my-gcp-project/zones/us-central1-a' does not have enough resources available to fulfill the request.",
+                                    }
+                                ]
+                            },
+                        }
+                    ).encode("utf-8")
+                raise AssertionError(f"Unexpected request: {method} {url}")
+
+            client = POWER.ComputeClient(
+                config=self.config,
+                http_request=exhausted_http,
+                signer=lambda data, key: b"sig",
+                time_fn=clock.time,
+                sleep_fn=clock.sleep,
+            )
+            with self.assertRaises(POWER.GcpApiError) as ctx:
+                POWER.do_wake(client, tcp_check=lambda h, p, t: True, log=io.StringIO())
+            msg = str(ctx.exception)
+            self.assertIn("us-central1-a", msg)
+            self.assertIn("dev-vm", msg)
+            self.assertIn("lacks capacity", msg)
+            self.assertIn("Retry shortly", msg)
+            self.assertIn("machine series", msg)
+            self.assertIn(code, msg)
 
     def test_setup_gcp_iam_dry_run_smoke(self) -> None:
         script = REPO_ROOT / "scripts" / "setup-gcp-iam.sh"

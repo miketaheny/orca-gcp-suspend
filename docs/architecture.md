@@ -7,6 +7,7 @@ This document details the internals of `orca-gcp-power`, `orca-idle-watchdog`, a
 1. **`bin/orca-gcp-power`** — Stateless CLI + SSH `ProxyCommand` helper used on both clients (to wake/check/suspend) and the GCP VM itself (invoked by the watchdog to self-suspend).
 2. **`bin/orca-idle-watchdog`** — Oneshot evaluator executed every minute by `orca-idle-watchdog.timer`, persisting minimal tick state in `/var/lib/orca-gcp-suspend/state.json`.
 3. **`bin/orca-suspend-inhibit`** — Lightweight CLI writing `/run/orca-gcp-suspend/inhibit` to pause auto-suspend temporarily or indefinitely.
+4. **`bin/orca-gcp-network-resume`** — Post-resume systemd hook (`orca-gcp-network-resume.service`) that recovers dropped DHCPv4 default routes and stalled `tailscaled` sessions after ACPI S3 resume on GCP gVNIC VMs.
 
 ## `orca-gcp-power` Design
 
@@ -36,6 +37,11 @@ Instead of invoking `gcloud` (slow startup, large dependency footprint, broad us
 | `STAGING` / `PROVISIONING` / `REPAIRING` | Poll until `RUNNING` |
 
 Once `RUNNING`, `wake` polls TCP connectivity on `TAILSCALE_IP:SSH_PORT` (and `TAILSCALE_IP:ORCA_PORT` when `--wait-orca` is set) until reachable or timeout.
+
+### Operation Timeouts & Zone Capacity Errors
+
+- **Separate operation vs. wake timeouts**: Suspending a 32+ GiB RAM VM can take 120–160 seconds while GCP flushes memory state to persistent storage. `OPERATION_TIMEOUT_SECONDS` (default `240`) governs `--wait` polling on `suspend`, `resume`, `start`, and `stop` independently of `WAKE_TIMEOUT_SECONDS` (default `120`).
+- **Zone capacity exhaustion (`ZONE_RESOURCE_POOL_EXHAUSTED`)**: Because suspending a VM releases its underlying physical host, resuming requires available capacity for that machine series in the same zone. When GCP returns `ZONE_RESOURCE_POOL_EXHAUSTED` (either in a zone operation error or synchronously from the API), `orca-gcp-power` translates it into an actionable error naming the zone and instance and suggesting retrying shortly or switching zones/machine series.
 
 ### Half-Close-Safe `ssh-proxy`
 
@@ -91,3 +97,14 @@ State updates use `tempfile.mkstemp` in the same directory followed by `os.repla
 - Existing dev sockets only count as active when their combined `bytes_received + bytes_sent` (or `bytes_acked`) increases by at least `DEV_TRAFFIC_MIN_BYTES` (default `1024` bytes) between ticks; newly opened dev sockets are compared against baseline `0`.
 - `tailscale0` interface byte deltas require at least `TAILSCALE_TRAFFIC_THRESHOLD_BYTES` (`131072` bytes = 128 KiB per minute), filtering out periodic Orca keepalives while catching active file transfers, heavy terminal streaming, or non-standard dev ports.
 - Under `orca-terminal-host`, bare login shells (`bash`, `zsh`, `sh`, `fish`, `dash`) do not keep the VM awake; only active child processes running inside those shells (or matching `ACTIVE_PROCESS_PATTERNS`) do.
+
+## Post-Resume Network Recovery (`orca-gcp-network-resume`)
+
+During live suspend/resume testing on Debian 13 with GCP gVNIC (`ens3`), ACPI S3 resume can race with `systemd-networkd` / `netplan` reconfiguration, leaving the primary interface up without its DHCPv4 default route (manifesting as kernel martian packet warnings and `tailscaled` logging `network is unreachable`).
+
+`systemd/orca-gcp-network-resume.service` (`After=systemd-suspend.service`, `Type=oneshot`, `WantedBy=suspend.target`) runs `/usr/local/bin/orca-gcp-network-resume` automatically on every resume:
+
+1. Waits 3 seconds (`RESUME_SETTLE_SECONDS=3`) for link-up and DHCP negotiation to settle.
+2. Checks `ip -4 route show default`. If present, takes no disruptive network action.
+3. If the default IPv4 route is missing, retries up to 3 times (`MAX_ATTEMPTS=3`): restarts `systemd-networkd`, re-checks the default route, and falls back to `networkctl reconfigure` on each `en*`/`eth*` interface if still missing.
+4. Queries `tailscale status --json` and restarts `tailscaled` **only** if `BackendState` is not `"Running"`, avoiding unnecessary disruption when Tailscale reconnects cleanly on its own.

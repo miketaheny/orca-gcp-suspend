@@ -140,6 +140,7 @@ orca-suspend-inhibit off       # remove lock and re-enable auto-suspend
 | `ORCA_PORT` | `6768` | Orca server TCP port |
 | `SSH_PORT` | `22` | SSH TCP port |
 | `WAKE_TIMEOUT_SECONDS` | `120` | Max seconds to wait during `wake` / `ssh-proxy` |
+| `OPERATION_TIMEOUT_SECONDS` | `240` | Max seconds to wait for `--wait` GCP zone operations (`suspend`/`resume`/`start`/`stop`; 32+ GiB VMs can take 120–160s to suspend) |
 
 ### Idle Watchdog (`config/server.env.example`)
 
@@ -161,8 +162,11 @@ orca-suspend-inhibit off       # remove lock and re-enable auto-suspend
 | `POWER_BIN` | `/usr/local/bin/orca-gcp-power` | Power binary invoked to suspend the VM |
 | `DRY_RUN` | `false` | When `true`, logs suspend decisions without calling GCP |
 
-## Troubleshooting
+## Troubleshooting & GCP Caveats
 
+- **Debian 13 + GCP gVNIC (`ens3`) post-resume network drop**: On Debian 13 VMs using gVNIC, ACPI S3 resume can race with `systemd-networkd` / `netplan` and drop the DHCPv4 default route (causing martian packets and `tailscaled` `network is unreachable`). `scripts/install-vm.sh` installs and enables `orca-gcp-network-resume.service` (`After=systemd-suspend.service`, `WantedBy=suspend.target`), which runs `orca-gcp-network-resume` 3 seconds after resume to verify `ip -4 route show default`, restart `systemd-networkd` (with `networkctl reconfigure` fallback on `en*`/`eth*`) across up to 3 attempts if missing, and restart `tailscaled` only if `tailscale status --json` is not `Running`. Inspect logs with `journalctl -u orca-gcp-network-resume.service -n 50 --no-pager`.
+- **`ZONE_RESOURCE_POOL_EXHAUSTED` on resume/start**: GCP zones can temporarily run out of host capacity for specific machine shapes (for example newer series like `n4d-highmem-4`). Because suspended VMs release their physical host, resuming requires available capacity in that zone. `orca-gcp-power` surfaces an explicit, actionable error when this occurs — retry shortly, or move the VM to another zone / switch machine series if the zone is frequently constrained.
+- **Large-RAM suspend duration (32+ GiB VMs)**: Suspending a 32+ GiB RAM VM writes full memory state to disk and commonly takes 120–160 seconds. `OPERATION_TIMEOUT_SECONDS` defaults to `240` (separate from `WAKE_TIMEOUT_SECONDS=120`) so `suspend --wait` does not time out prematurely; increase it further for 64+ GiB VMs.
 - **VM never suspends**: Run `sudo orca-idle-watchdog --status` to see the exact active signal in `Active Signals` (e.g., `cpu_load:0.92`, `proc:vitest(pid=...)`, `ssh_tty:pts/0`, or `dev_traffic:...`).
 - **VM suspends right after resuming**: Ensure `RESUME_GAP_SECONDS` (default `180`) is greater than the systemd timer interval (`60s`) and smaller than typical suspend durations, and check that `/var/lib/orca-gcp-suspend/state.json` is writable.
 - **`ssh-proxy` fails with permission or auth errors**: Verify `~/.config/orca-gcp-suspend/sa-key.json` exists (`chmod 600`), `openssl` is in `PATH`, and `orca-gcp-power status` works directly.

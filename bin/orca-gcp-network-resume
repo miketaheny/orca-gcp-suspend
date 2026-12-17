@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Post-resume GCP DHCPv4 + Tailscale recovery hook.
+#
+# On Debian 13 + GCP gVNIC (e.g. ens3), ACPI S3 resume can trigger a
+# systemd-networkd / netplan reconfigure race that drops the DHCPv4 default
+# route, causing martian packets and `tailscaled` "network is unreachable".
+#
+# Triggered automatically via systemd/orca-gcp-network-resume.service after
+# systemd-suspend.service.
+
+set -euo pipefail
+
+RESUME_SETTLE_SECONDS="${RESUME_SETTLE_SECONDS:-3}"
+RETRY_WAIT_SECONDS="${RETRY_WAIT_SECONDS:-4}"
+MAX_ATTEMPTS="${MAX_ATTEMPTS:-3}"
+SYS_NET_DIR="${SYS_NET_DIR:-/sys/class/net}"
+
+log() {
+  printf '[orca-gcp-network-resume] %s\n' "$*"
+}
+
+has_default_v4_route() {
+  if ! command -v ip >/dev/null 2>&1; then
+    return 1
+  fi
+  ip -4 route show default 2>/dev/null | grep -q '^default'
+}
+
+list_primary_ifaces() {
+  local path name
+  if [[ -d "${SYS_NET_DIR}" ]]; then
+    for path in "${SYS_NET_DIR}"/en* "${SYS_NET_DIR}"/eth*; do
+      if [[ -e "${path}" ]]; then
+        name="$(basename "${path}")"
+        printf '%s\n' "${name}"
+      fi
+    done
+  fi
+}
+
+reconfigure_ifaces() {
+  if ! command -v networkctl >/dev/null 2>&1; then
+    log "networkctl not available; skipping interface reconfigure fallback."
+    return 0
+  fi
+  local iface found=0
+  while IFS= read -r iface; do
+    [[ -z "${iface}" ]] && continue
+    found=1
+    log "Running networkctl reconfigure ${iface}..."
+    networkctl reconfigure "${iface}" || true
+  done < <(list_primary_ifaces)
+  if [[ "${found}" -eq 0 ]]; then
+    log "No en*/eth* interfaces found under ${SYS_NET_DIR}."
+  fi
+}
+
+recover_default_route() {
+  if has_default_v4_route; then
+    log "Default IPv4 route is already present."
+    return 0
+  fi
+
+  local attempt
+  for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
+    log "Default IPv4 route missing (attempt ${attempt}/${MAX_ATTEMPTS}); restarting systemd-networkd..."
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl restart systemd-networkd || true
+    fi
+
+    if [[ "${RETRY_WAIT_SECONDS}" -gt 0 ]]; then
+      sleep "${RETRY_WAIT_SECONDS}"
+    fi
+    if has_default_v4_route; then
+      log "Default IPv4 route restored after systemd-networkd restart (attempt ${attempt})."
+      return 0
+    fi
+
+    log "Default IPv4 route still missing (attempt ${attempt}/${MAX_ATTEMPTS}); falling back to networkctl reconfigure..."
+    reconfigure_ifaces
+
+    if [[ "${RETRY_WAIT_SECONDS}" -gt 0 ]]; then
+      sleep "${RETRY_WAIT_SECONDS}"
+    fi
+    if has_default_v4_route; then
+      log "Default IPv4 route restored after networkctl reconfigure (attempt ${attempt})."
+      return 0
+    fi
+  done
+
+  log "ERROR: Default IPv4 route did not return after ${MAX_ATTEMPTS} attempts." >&2
+  return 1
+}
+
+check_and_recover_tailscale() {
+  if ! command -v tailscale >/dev/null 2>&1; then
+    log "tailscale CLI not found; skipping tailscaled check."
+    return 0
+  fi
+
+  local status_json
+  status_json="$(tailscale status --json 2>/dev/null || true)"
+  if printf '%s' "${status_json}" | grep -Eq '"BackendState"[[:space:]]*:[[:space:]]*"Running"'; then
+    log "Tailscale BackendState is Running; no restart needed."
+    return 0
+  fi
+
+  log "Tailscale is not Running; restarting tailscaled..."
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl restart tailscaled || true
+  fi
+}
+
+main() {
+  if [[ "${RESUME_SETTLE_SECONDS}" -gt 0 ]]; then
+    sleep "${RESUME_SETTLE_SECONDS}"
+  fi
+
+  local route_rc=0
+  if ! recover_default_route; then
+    route_rc=1
+  fi
+
+  check_and_recover_tailscale
+  return "${route_rc}"
+}
+
+main "$@"

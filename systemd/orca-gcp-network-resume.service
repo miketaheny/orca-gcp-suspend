@@ -1,0 +1,14 @@
+[Unit]
+Description=Recover GCP DHCPv4 route and Tailscale after ACPI S3 resume
+Documentation=https://github.com/miketaheny/orca-gcp-suspend
+After=systemd-suspend.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/orca-gcp-network-resume
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=60
+
+[Install]
+WantedBy=suspend.target
