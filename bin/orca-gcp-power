@@ -1,0 +1,968 @@
+#!/usr/bin/env python3
+"""GCP Compute Engine VM power controller and auto-waking SSH ProxyCommand.
+
+Zero third-party Python dependencies (Python 3.9+ stdlib + openssl CLI only).
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import errno
+import json
+import os
+import select
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, TextIO, Tuple
+
+COMPUTE_SCOPE = "https://www.googleapis.com/auth/compute"
+DEFAULT_TOKEN_URI = "https://oauth2.googleapis.com/token"
+COMPUTE_API_BASE = "https://compute.googleapis.com/compute/v1"
+
+DEFAULT_ORCA_PORT = 6768
+DEFAULT_SSH_PORT = 22
+DEFAULT_WAKE_TIMEOUT_SECONDS = 120
+DEFAULT_POLL_INTERVAL_SECONDS = 2.0
+FAST_CONNECT_TIMEOUT_SECONDS = 2.0
+
+TRANSITION_TO_STOPPED_STATES = {"SUSPENDING", "STOPPING"}
+TRANSITION_TO_RUNNING_STATES = {"PROVISIONING", "STAGING", "REPAIRING"}
+STOPPED_STATES = {"TERMINATED", "STOPPED"}
+
+
+class PowerError(Exception):
+    """Base error raised for configuration, auth, API, or timeout failures."""
+
+
+class ConfigError(PowerError):
+    """Raised when required configuration is missing or invalid."""
+
+
+class GcpApiError(PowerError):
+    """Raised when a GCP OAuth2 or Compute Engine API request fails."""
+
+    def __init__(self, message: str, status_code: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+@dataclass
+class PowerConfig:
+    gcp_project: str
+    gcp_zone: str
+    gcp_instance: str
+    gcp_sa_key_file: str
+    tailscale_ip: str = ""
+    orca_port: int = DEFAULT_ORCA_PORT
+    ssh_port: int = DEFAULT_SSH_PORT
+    wake_timeout_seconds: int = DEFAULT_WAKE_TIMEOUT_SECONDS
+    config_path: Optional[str] = None
+
+
+def parse_env_file(path: Path) -> Dict[str, str]:
+    """Parse a KEY=VALUE shell-style config file without executing it."""
+    values: Dict[str, str] = {}
+    with path.open("r", encoding="utf-8") as handle:
+        for raw_line in handle:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            if "=" not in line:
+                continue
+            key, raw_val = line.split("=", 1)
+            key = key.strip()
+            val = raw_val.strip()
+            if not key:
+                continue
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            else:
+                # Strip inline comment on unquoted values (preceded by whitespace)
+                for idx, ch in enumerate(val):
+                    if ch == "#" and idx > 0 and val[idx - 1].isspace():
+                        val = val[:idx].rstrip()
+                        break
+            values[key] = val
+    return values
+
+
+def resolve_config_path(
+    explicit_path: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+    home_dir: Optional[Path] = None,
+) -> Optional[Path]:
+    """Find the active config file according to documented precedence."""
+    env_map = os.environ if env is None else env
+    if explicit_path:
+        path = Path(os.path.expanduser(explicit_path))
+        if not path.is_file():
+            raise ConfigError(f"Config file not found: {path}")
+        return path
+
+    env_cfg = env_map.get("ORCA_GCP_SUSPEND_CONFIG", "").strip()
+    if env_cfg:
+        path = Path(os.path.expanduser(env_cfg))
+        if not path.is_file():
+            raise ConfigError(f"Config file from ORCA_GCP_SUSPEND_CONFIG not found: {path}")
+        return path
+
+    base_home = Path.home() if home_dir is None else home_dir
+    candidates = [
+        base_home / ".config" / "orca-gcp-suspend" / "config.env",
+        Path("/etc/orca-gcp-suspend/config.env"),
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _parse_int(name: str, raw: str, default: int, minimum: int = 1) -> int:
+    if raw == "":
+        return default
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ConfigError(f"{name} must be an integer, got {raw!r}") from exc
+    if val < minimum:
+        raise ConfigError(f"{name} must be >= {minimum}, got {val}")
+    return val
+
+
+def load_config(
+    explicit_path: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+    home_dir: Optional[Path] = None,
+) -> PowerConfig:
+    """Load PowerConfig from config file plus environment variable overrides."""
+    env_map = os.environ if env is None else env
+    cfg_path = resolve_config_path(explicit_path=explicit_path, env=env_map, home_dir=home_dir)
+    merged: Dict[str, str] = {}
+    if cfg_path is not None:
+        merged.update(parse_env_file(cfg_path))
+
+    keys = (
+        "GCP_PROJECT",
+        "GCP_ZONE",
+        "GCP_INSTANCE",
+        "GCP_SA_KEY_FILE",
+        "TAILSCALE_IP",
+        "ORCA_PORT",
+        "SSH_PORT",
+        "WAKE_TIMEOUT_SECONDS",
+    )
+    for key in keys:
+        if key in env_map and env_map[key] != "":
+            merged[key] = env_map[key]
+
+    missing = [
+        k for k in ("GCP_PROJECT", "GCP_ZONE", "GCP_INSTANCE", "GCP_SA_KEY_FILE")
+        if not merged.get(k, "").strip()
+    ]
+    if missing:
+        src = str(cfg_path) if cfg_path else "no config file found"
+        raise ConfigError(
+            f"Missing required configuration: {', '.join(missing)} (source: {src})"
+        )
+
+    sa_key_file = os.path.expanduser(merged["GCP_SA_KEY_FILE"].strip())
+    return PowerConfig(
+        gcp_project=merged["GCP_PROJECT"].strip(),
+        gcp_zone=merged["GCP_ZONE"].strip(),
+        gcp_instance=merged["GCP_INSTANCE"].strip(),
+        gcp_sa_key_file=sa_key_file,
+        tailscale_ip=merged.get("TAILSCALE_IP", "").strip(),
+        orca_port=_parse_int("ORCA_PORT", merged.get("ORCA_PORT", "").strip(), DEFAULT_ORCA_PORT, 1),
+        ssh_port=_parse_int("SSH_PORT", merged.get("SSH_PORT", "").strip(), DEFAULT_SSH_PORT, 1),
+        wake_timeout_seconds=_parse_int(
+            "WAKE_TIMEOUT_SECONDS",
+            merged.get("WAKE_TIMEOUT_SECONDS", "").strip(),
+            DEFAULT_WAKE_TIMEOUT_SECONDS,
+            1,
+        ),
+        config_path=str(cfg_path) if cfg_path else None,
+    )
+
+
+def b64url_encode(data: bytes) -> str:
+    """Base64url encode without '=' padding (RFC 7515)."""
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def sign_rs256_with_openssl(signing_input: bytes, private_key_pem: str) -> bytes:
+    """Sign bytes with RS256 using openssl CLI and a chmod 600 temporary key file."""
+    fd, tmp_path = tempfile.mkstemp(prefix="orca-gcp-key-", suffix=".pem")
+    try:
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "wb") as key_handle:
+            key_handle.write(private_key_pem.encode("utf-8"))
+        proc = subprocess.run(
+            ["openssl", "dgst", "-sha256", "-sign", tmp_path],
+            input=signing_input,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise GcpApiError(f"openssl signing failed (rc={proc.returncode}): {err}")
+        return proc.stdout
+    except FileNotFoundError as exc:
+        raise GcpApiError("openssl CLI not found in PATH") from exc
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def build_service_account_jwt(
+    sa_info: Mapping[str, Any],
+    scope: str = COMPUTE_SCOPE,
+    now: Optional[int] = None,
+    ttl_seconds: int = 3600,
+    signer: Callable[[bytes, str], bytes] = sign_rs256_with_openssl,
+) -> Tuple[str, str]:
+    """Create a signed RS256 JWT assertion and return (jwt_str, token_uri)."""
+    client_email = sa_info.get("client_email")
+    private_key = sa_info.get("private_key")
+    if not client_email or not private_key:
+        raise ConfigError("Service account JSON must contain 'client_email' and 'private_key'")
+    token_uri = str(sa_info.get("token_uri") or DEFAULT_TOKEN_URI)
+    issued_at = int(time.time()) if now is None else int(now)
+
+    header: Dict[str, Any] = {"alg": "RS256", "typ": "JWT"}
+    if sa_info.get("private_key_id"):
+        header["kid"] = str(sa_info["private_key_id"])
+
+    claims: Dict[str, Any] = {
+        "iss": str(client_email),
+        "scope": scope,
+        "aud": token_uri,
+        "iat": issued_at,
+        "exp": issued_at + ttl_seconds,
+    }
+
+    header_b64 = b64url_encode(json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    claims_b64 = b64url_encode(json.dumps(claims, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    signing_input = f"{header_b64}.{claims_b64}".encode("ascii")
+    signature = signer(signing_input, str(private_key))
+    sig_b64 = b64url_encode(signature)
+    return f"{header_b64}.{claims_b64}.{sig_b64}", token_uri
+
+
+def _default_http_request(
+    url: str,
+    method: str = "GET",
+    headers: Optional[Dict[str, str]] = None,
+    body: Optional[bytes] = None,
+    timeout: float = 30.0,
+) -> Tuple[int, bytes]:
+    req = urllib.request.Request(url=url, data=body, method=method)
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return int(resp.status), resp.read()
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read()
+        msg = err_body.decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(msg)
+            if isinstance(parsed, dict):
+                if isinstance(parsed.get("error"), dict) and parsed["error"].get("message"):
+                    msg = str(parsed["error"]["message"])
+                elif parsed.get("error_description"):
+                    msg = str(parsed["error_description"])
+                elif parsed.get("error"):
+                    msg = str(parsed["error"])
+        except ValueError:
+            pass
+        raise GcpApiError(f"HTTP {exc.code} for {method} {url}: {msg}", status_code=exc.code) from exc
+    except urllib.error.URLError as exc:
+        raise GcpApiError(f"Network error for {method} {url}: {exc.reason}") from exc
+
+
+class ComputeClient:
+    """Minimal Compute Engine REST API v1 client using service account JWT OAuth2."""
+
+    def __init__(
+        self,
+        config: PowerConfig,
+        http_request: Callable[..., Tuple[int, bytes]] = _default_http_request,
+        signer: Callable[[bytes, str], bytes] = sign_rs256_with_openssl,
+        time_fn: Callable[[], float] = time.time,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.config = config
+        self._http_request = http_request
+        self._signer = signer
+        self._time_fn = time_fn
+        self._sleep_fn = sleep_fn
+        self._access_token: Optional[str] = None
+        self._token_expiry: float = 0.0
+
+    def _load_sa_info(self) -> Dict[str, Any]:
+        key_path = Path(self.config.gcp_sa_key_file)
+        if not key_path.is_file():
+            raise ConfigError(f"Service account key file not found: {key_path}")
+        try:
+            with key_path.open("r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError) as exc:
+            raise ConfigError(f"Failed to read service account key {key_path}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ConfigError(f"Invalid service account JSON in {key_path}")
+        return data
+
+    def get_access_token(self) -> str:
+        now = self._time_fn()
+        if self._access_token and now < (self._token_expiry - 60):
+            return self._access_token
+
+        sa_info = self._load_sa_info()
+        assertion, token_uri = build_service_account_jwt(
+            sa_info=sa_info,
+            scope=COMPUTE_SCOPE,
+            now=int(now),
+            signer=self._signer,
+        )
+        form_data = urllib.parse.urlencode(
+            {
+                "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                "assertion": assertion,
+            }
+        ).encode("ascii")
+        _, resp_bytes = self._http_request(
+            url=token_uri,
+            method="POST",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            body=form_data,
+            timeout=20.0,
+        )
+        try:
+            payload = json.loads(resp_bytes.decode("utf-8"))
+        except ValueError as exc:
+            raise GcpApiError("Invalid JSON response from OAuth2 token endpoint") from exc
+
+        token = payload.get("access_token")
+        if not token:
+            raise GcpApiError(f"OAuth2 response missing access_token: {payload}")
+        expires_in = int(payload.get("expires_in", 3600))
+        self._access_token = str(token)
+        self._token_expiry = now + expires_in
+        return self._access_token
+
+    def _zone_base(self) -> str:
+        proj = urllib.parse.quote(self.config.gcp_project, safe="")
+        zone = urllib.parse.quote(self.config.gcp_zone, safe="")
+        return f"{COMPUTE_API_BASE}/projects/{proj}/zones/{zone}"
+
+    def _instance_url(self, action: Optional[str] = None) -> str:
+        inst = urllib.parse.quote(self.config.gcp_instance, safe="")
+        base = f"{self._zone_base()}/instances/{inst}"
+        return f"{base}/{action}" if action else base
+
+    def _operation_url(self, op_name: str) -> str:
+        op = urllib.parse.quote(op_name, safe="")
+        return f"{self._zone_base()}/operations/{op}"
+
+    def _api_json(self, method: str, url: str) -> Dict[str, Any]:
+        token = self.get_access_token()
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+        }
+        body = b"" if method == "POST" else None
+        if method == "POST":
+            headers["Content-Length"] = "0"
+        _, resp_bytes = self._http_request(
+            url=url,
+            method=method,
+            headers=headers,
+            body=body,
+            timeout=30.0,
+        )
+        if not resp_bytes:
+            return {}
+        try:
+            data = json.loads(resp_bytes.decode("utf-8"))
+        except ValueError as exc:
+            raise GcpApiError(f"Invalid JSON response from {url}") from exc
+        if not isinstance(data, dict):
+            raise GcpApiError(f"Unexpected non-object JSON response from {url}")
+        return data
+
+    def get_instance(self) -> Dict[str, Any]:
+        return self._api_json("GET", self._instance_url())
+
+    def suspend_instance(self) -> Dict[str, Any]:
+        return self._api_json("POST", self._instance_url("suspend"))
+
+    def resume_instance(self) -> Dict[str, Any]:
+        return self._api_json("POST", self._instance_url("resume"))
+
+    def start_instance(self) -> Dict[str, Any]:
+        return self._api_json("POST", self._instance_url("start"))
+
+    def stop_instance(self) -> Dict[str, Any]:
+        return self._api_json("POST", self._instance_url("stop"))
+
+    def get_zone_operation(self, op_name: str) -> Dict[str, Any]:
+        return self._api_json("GET", self._operation_url(op_name))
+
+    def wait_operation(
+        self,
+        op_name: str,
+        timeout_seconds: float = DEFAULT_WAKE_TIMEOUT_SECONDS,
+        poll_interval: float = DEFAULT_POLL_INTERVAL_SECONDS,
+    ) -> Dict[str, Any]:
+        deadline = self._time_fn() + timeout_seconds
+        while True:
+            op = self.get_zone_operation(op_name)
+            if op.get("status") == "DONE":
+                if op.get("error"):
+                    errors = op["error"].get("errors", [])
+                    detail = "; ".join(
+                        f"{e.get('code', 'ERROR')}: {e.get('message', '')}" for e in errors
+                    ) or str(op["error"])
+                    raise GcpApiError(f"GCP operation {op_name} failed: {detail}")
+                return op
+            remaining = deadline - self._time_fn()
+            if remaining <= 0:
+                raise PowerError(f"Timed out waiting for GCP operation {op_name}")
+            self._sleep_fn(min(poll_interval, remaining))
+
+
+def check_tcp_reachable(host: str, port: int, timeout: float = FAST_CONNECT_TIMEOUT_SECONDS) -> bool:
+    """Return True if a TCP connection to host:port succeeds within timeout."""
+    if not host:
+        return False
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _short_resource_name(url_or_name: str) -> str:
+    if not url_or_name:
+        return ""
+    return url_or_name.rstrip("/").rsplit("/", 1)[-1]
+
+
+def do_status(
+    client: ComputeClient,
+    tcp_check: Callable[[str, int, float], bool] = check_tcp_reachable,
+) -> Dict[str, Any]:
+    """Gather VM status, metadata, and TCP reachability."""
+    inst = client.get_instance()
+    cfg = client.config
+    ssh_ok = tcp_check(cfg.tailscale_ip, cfg.ssh_port, FAST_CONNECT_TIMEOUT_SECONDS) if cfg.tailscale_ip else None
+    orca_ok = tcp_check(cfg.tailscale_ip, cfg.orca_port, FAST_CONNECT_TIMEOUT_SECONDS) if cfg.tailscale_ip else None
+    return {
+        "name": inst.get("name", cfg.gcp_instance),
+        "project": cfg.gcp_project,
+        "zone": _short_resource_name(str(inst.get("zone", cfg.gcp_zone))),
+        "machineType": _short_resource_name(str(inst.get("machineType", ""))),
+        "status": str(inst.get("status", "UNKNOWN")),
+        "tailscaleIp": cfg.tailscale_ip or None,
+        "sshPort": cfg.ssh_port,
+        "sshReachable": ssh_ok,
+        "orcaPort": cfg.orca_port,
+        "orcaReachable": orca_ok,
+    }
+
+
+def do_suspend(
+    client: ComputeClient,
+    wait: bool = False,
+    log: TextIO = sys.stdout,
+) -> str:
+    """Idempotently suspend the VM."""
+    status = str(client.get_instance().get("status", "UNKNOWN"))
+    if status == "SUSPENDED" or status in STOPPED_STATES:
+        print(f"Instance {client.config.gcp_instance} is already {status}; nothing to do.", file=log)
+        return status
+    if status == "SUSPENDING":
+        print(f"Instance {client.config.gcp_instance} is already SUSPENDING.", file=log)
+        if wait:
+            return _wait_until_status(client, {"SUSPENDED"}, client.config.wake_timeout_seconds)
+        return status
+
+    op = client.suspend_instance()
+    op_name = str(op.get("name", ""))
+    print(f"Suspending {client.config.gcp_instance} (operation: {op_name})...", file=log)
+    if wait and op_name:
+        client.wait_operation(op_name, timeout_seconds=client.config.wake_timeout_seconds)
+        print(f"Instance {client.config.gcp_instance} is now SUSPENDED.", file=log)
+        return "SUSPENDED"
+    return "SUSPENDING"
+
+
+def do_resume(
+    client: ComputeClient,
+    wait: bool = False,
+    log: TextIO = sys.stdout,
+) -> str:
+    """Resume a SUSPENDED VM (idempotent if already RUNNING)."""
+    status = str(client.get_instance().get("status", "UNKNOWN"))
+    if status == "RUNNING":
+        print(f"Instance {client.config.gcp_instance} is already RUNNING.", file=log)
+        return status
+    if status != "SUSPENDED":
+        raise PowerError(
+            f"Cannot resume instance {client.config.gcp_instance} in state {status} "
+            "(use 'start' for TERMINATED or 'wake' for automatic handling)."
+        )
+    op = client.resume_instance()
+    op_name = str(op.get("name", ""))
+    print(f"Resuming {client.config.gcp_instance} (operation: {op_name})...", file=log)
+    if wait and op_name:
+        client.wait_operation(op_name, timeout_seconds=client.config.wake_timeout_seconds)
+        print(f"Instance {client.config.gcp_instance} is now RUNNING.", file=log)
+        return "RUNNING"
+    return "RESUMING"
+
+
+def do_start(
+    client: ComputeClient,
+    wait: bool = False,
+    log: TextIO = sys.stdout,
+) -> str:
+    """Start a TERMINATED VM (idempotent if already RUNNING)."""
+    status = str(client.get_instance().get("status", "UNKNOWN"))
+    if status == "RUNNING":
+        print(f"Instance {client.config.gcp_instance} is already RUNNING.", file=log)
+        return status
+    if status == "SUSPENDED":
+        raise PowerError(
+            f"Instance {client.config.gcp_instance} is SUSPENDED; use 'resume' or 'wake'."
+        )
+    op = client.start_instance()
+    op_name = str(op.get("name", ""))
+    print(f"Starting {client.config.gcp_instance} (operation: {op_name})...", file=log)
+    if wait and op_name:
+        client.wait_operation(op_name, timeout_seconds=client.config.wake_timeout_seconds)
+        print(f"Instance {client.config.gcp_instance} is now RUNNING.", file=log)
+        return "RUNNING"
+    return "STARTING"
+
+
+def do_stop(
+    client: ComputeClient,
+    wait: bool = False,
+    log: TextIO = sys.stdout,
+) -> str:
+    """Stop a RUNNING VM (idempotent if already TERMINATED)."""
+    status = str(client.get_instance().get("status", "UNKNOWN"))
+    if status in STOPPED_STATES:
+        print(f"Instance {client.config.gcp_instance} is already {status}; nothing to do.", file=log)
+        return status
+    op = client.stop_instance()
+    op_name = str(op.get("name", ""))
+    print(f"Stopping {client.config.gcp_instance} (operation: {op_name})...", file=log)
+    if wait and op_name:
+        client.wait_operation(op_name, timeout_seconds=client.config.wake_timeout_seconds)
+        print(f"Instance {client.config.gcp_instance} is now TERMINATED.", file=log)
+        return "TERMINATED"
+    return "STOPPING"
+
+
+def _wait_until_status(
+    client: ComputeClient,
+    target_states: set,
+    timeout_seconds: float,
+    poll_interval: float = DEFAULT_POLL_INTERVAL_SECONDS,
+) -> str:
+    deadline = client._time_fn() + timeout_seconds
+    while True:
+        status = str(client.get_instance().get("status", "UNKNOWN"))
+        if status in target_states:
+            return status
+        remaining = deadline - client._time_fn()
+        if remaining <= 0:
+            raise PowerError(
+                f"Timed out waiting for {client.config.gcp_instance} to reach "
+                f"{sorted(target_states)}; last status={status}"
+            )
+        client._sleep_fn(min(poll_interval, remaining))
+
+
+def _poll_tcp_until_ready(
+    host: str,
+    port: int,
+    deadline: float,
+    tcp_check: Callable[[str, int, float], bool],
+    time_fn: Callable[[], float],
+    sleep_fn: Callable[[float], None],
+    poll_interval: float = DEFAULT_POLL_INTERVAL_SECONDS,
+) -> None:
+    while True:
+        remaining = deadline - time_fn()
+        if remaining <= 0:
+            raise PowerError(f"Timed out waiting for TCP {host}:{port} to become reachable")
+        probe_timeout = min(FAST_CONNECT_TIMEOUT_SECONDS, max(0.5, remaining))
+        if tcp_check(host, port, probe_timeout):
+            return
+        remaining = deadline - time_fn()
+        if remaining <= 0:
+            raise PowerError(f"Timed out waiting for TCP {host}:{port} to become reachable")
+        sleep_fn(min(poll_interval, remaining))
+
+
+def do_wake(
+    client: ComputeClient,
+    wait_orca: bool = False,
+    timeout_seconds: Optional[int] = None,
+    target_host: Optional[str] = None,
+    target_port: Optional[int] = None,
+    tcp_check: Callable[[str, int, float], bool] = check_tcp_reachable,
+    log: TextIO = sys.stderr,
+    poll_interval: float = DEFAULT_POLL_INTERVAL_SECONDS,
+) -> Dict[str, Any]:
+    """Smart idempotent wake: resume/start/wait transition and verify TCP reachability."""
+    cfg = client.config
+    timeout = cfg.wake_timeout_seconds if timeout_seconds is None else timeout_seconds
+    deadline = client._time_fn() + timeout
+    actions_taken = []
+
+    while True:
+        status = str(client.get_instance().get("status", "UNKNOWN"))
+        remaining = deadline - client._time_fn()
+        if status == "RUNNING":
+            break
+        if remaining <= 0:
+            raise PowerError(
+                f"Timed out waiting for {cfg.gcp_instance} to reach RUNNING (last status: {status})"
+            )
+
+        if status == "SUSPENDED":
+            print(f"[orca-gcp-power] {cfg.gcp_instance} is SUSPENDED; resuming...", file=log)
+            op = client.resume_instance()
+            actions_taken.append("resume")
+            op_name = str(op.get("name", ""))
+            if op_name:
+                client.wait_operation(op_name, timeout_seconds=max(1.0, deadline - client._time_fn()), poll_interval=poll_interval)
+        elif status in STOPPED_STATES:
+            print(f"[orca-gcp-power] {cfg.gcp_instance} is {status}; starting...", file=log)
+            op = client.start_instance()
+            actions_taken.append("start")
+            op_name = str(op.get("name", ""))
+            if op_name:
+                client.wait_operation(op_name, timeout_seconds=max(1.0, deadline - client._time_fn()), poll_interval=poll_interval)
+        elif status in TRANSITION_TO_STOPPED_STATES or status in TRANSITION_TO_RUNNING_STATES:
+            print(f"[orca-gcp-power] {cfg.gcp_instance} is {status}; waiting for transition...", file=log)
+            client._sleep_fn(min(poll_interval, max(0.1, remaining)))
+        else:
+            raise PowerError(f"Unsupported GCP instance state during wake: {status}")
+
+    host = target_host if target_host is not None else cfg.tailscale_ip
+    primary_port = target_port if target_port is not None else cfg.ssh_port
+
+    if host:
+        print(f"[orca-gcp-power] Waiting for {host}:{primary_port}...", file=log)
+        _poll_tcp_until_ready(
+            host=host,
+            port=primary_port,
+            deadline=deadline,
+            tcp_check=tcp_check,
+            time_fn=client._time_fn,
+            sleep_fn=client._sleep_fn,
+            poll_interval=poll_interval,
+        )
+        if wait_orca and cfg.orca_port != primary_port:
+            print(f"[orca-gcp-power] Waiting for Orca port {host}:{cfg.orca_port}...", file=log)
+            _poll_tcp_until_ready(
+                host=host,
+                port=cfg.orca_port,
+                deadline=deadline,
+                tcp_check=tcp_check,
+                time_fn=client._time_fn,
+                sleep_fn=client._sleep_fn,
+                poll_interval=poll_interval,
+            )
+
+    print(f"[orca-gcp-power] {cfg.gcp_instance} is awake and reachable.", file=log)
+    return {
+        "instance": cfg.gcp_instance,
+        "status": "RUNNING",
+        "actions": actions_taken,
+        "host": host or None,
+        "port": primary_port if host else None,
+        "orcaVerified": bool(wait_orca and host),
+    }
+
+
+def relay_stdio_socket(
+    sock: socket.socket,
+    stdin_fd: int = 0,
+    stdout_fd: int = 1,
+    chunk_size: int = 16384,
+) -> None:
+    """Bidirectional half-close-safe relay between stdin/stdout and a TCP socket."""
+    sock.setblocking(False)
+    sock_fd = sock.fileno()
+    to_sock = bytearray()
+    to_stdout = bytearray()
+    stdin_eof = False
+    sock_eof = False
+    sock_wr_closed = False
+
+    while True:
+        if stdin_eof and not to_sock and not sock_wr_closed:
+            try:
+                sock.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            sock_wr_closed = True
+
+        if sock_eof and not to_stdout:
+            break
+
+        rlist = []
+        wlist = []
+        if not stdin_eof and len(to_sock) < chunk_size * 4:
+            rlist.append(stdin_fd)
+        if not sock_eof and len(to_stdout) < chunk_size * 4:
+            rlist.append(sock_fd)
+        if to_sock and not sock_wr_closed:
+            wlist.append(sock_fd)
+        if to_stdout:
+            wlist.append(stdout_fd)
+
+        if not rlist and not wlist:
+            break
+
+        try:
+            readable, writable, _ = select.select(rlist, wlist, [], 1.0)
+        except InterruptedError:
+            continue
+
+        if stdin_fd in readable:
+            try:
+                data = os.read(stdin_fd, chunk_size)
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                    data = None
+                else:
+                    data = b""
+            if data == b"":
+                stdin_eof = True
+            elif data:
+                to_sock.extend(data)
+
+        if sock_fd in readable:
+            try:
+                data = sock.recv(chunk_size)
+            except BlockingIOError:
+                data = None
+            except OSError:
+                data = b""
+            if data == b"":
+                sock_eof = True
+            elif data:
+                to_stdout.extend(data)
+
+        if sock_fd in writable and to_sock:
+            try:
+                sent = sock.send(to_sock)
+                if sent > 0:
+                    del to_sock[:sent]
+            except BlockingIOError:
+                pass
+            except OSError:
+                to_sock.clear()
+                sock_wr_closed = True
+                sock_eof = True
+
+        if stdout_fd in writable and to_stdout:
+            try:
+                # Limit single write to 4096 bytes so blocking pipes never stall
+                written = os.write(stdout_fd, bytes(to_stdout[:4096]))
+                if written > 0:
+                    del to_stdout[:written]
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                    pass
+                else:
+                    break
+
+
+def do_ssh_proxy(
+    host: str,
+    port: int,
+    config_path: Optional[str] = None,
+    timeout_seconds: Optional[int] = None,
+    log: TextIO = sys.stderr,
+) -> int:
+    """Fast-connect or auto-wake GCP VM and relay stdin/stdout <-> TCP socket."""
+    sock: Optional[socket.socket] = None
+    try:
+        sock = socket.create_connection((host, port), timeout=FAST_CONNECT_TIMEOUT_SECONDS)
+    except OSError:
+        print(
+            f"[orca-gcp-power] {host}:{port} unreachable; waking GCP VM...",
+            file=log,
+            flush=True,
+        )
+        cfg = load_config(explicit_path=config_path)
+        client = ComputeClient(cfg)
+        do_wake(
+            client=client,
+            wait_orca=False,
+            timeout_seconds=timeout_seconds,
+            target_host=host,
+            target_port=port,
+            log=log,
+        )
+        sock = socket.create_connection((host, port), timeout=10.0)
+
+    try:
+        relay_stdio_socket(sock)
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--config",
+        default=argparse.SUPPRESS,
+        help="Path to config.env file (overrides ORCA_GCP_SUSPEND_CONFIG and default paths)",
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="orca-gcp-power",
+        description="Control GCP Compute Engine VM suspend/resume/wake and auto-waking SSH proxy.",
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Path to config.env file (overrides ORCA_GCP_SUSPEND_CONFIG and default paths)",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_status = sub.add_parser("status", parents=[common], help="Show GCP VM status and TCP reachability")
+    p_status.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_suspend = sub.add_parser("suspend", parents=[common], help="Suspend VM (idempotent)")
+    p_suspend.add_argument("--wait", action="store_true", help="Wait for GCP operation to complete")
+
+    p_resume = sub.add_parser("resume", parents=[common], help="Resume a SUSPENDED VM")
+    p_resume.add_argument("--wait", action="store_true", help="Wait for GCP operation to complete")
+
+    p_start = sub.add_parser("start", parents=[common], help="Start a TERMINATED VM")
+    p_start.add_argument("--wait", action="store_true", help="Wait for GCP operation to complete")
+
+    p_stop = sub.add_parser("stop", parents=[common], help="Stop a RUNNING VM")
+    p_stop.add_argument("--wait", action="store_true", help="Wait for GCP operation to complete")
+
+    p_wake = sub.add_parser(
+        "wake",
+        parents=[common],
+        help="Idempotently wake VM from any state and wait for TCP reachability",
+    )
+    p_wake.add_argument("--wait-orca", action="store_true", help="Also wait for ORCA_PORT TCP reachability")
+    p_wake.add_argument("--timeout", type=int, default=None, help="Override WAKE_TIMEOUT_SECONDS")
+
+    p_proxy = sub.add_parser(
+        "ssh-proxy",
+        parents=[common],
+        help="SSH ProxyCommand helper: fast connect or auto-wake and relay stdio",
+    )
+    p_proxy.add_argument("host", help="Target host or IP (SSH %%h)")
+    p_proxy.add_argument("port", type=int, help="Target TCP port (SSH %%p)")
+    p_proxy.add_argument("--timeout", type=int, default=None, help="Override WAKE_TIMEOUT_SECONDS")
+
+    return parser
+
+
+def _print_status_human(info: Dict[str, Any], out: TextIO = sys.stdout) -> None:
+    def _fmt_reach(val: Optional[bool]) -> str:
+        if val is None:
+            return "not configured"
+        return "reachable" if val else "unreachable"
+
+    print(f"Instance:     {info['name']} ({info['project']}/{info['zone']})", file=out)
+    print(f"Machine Type: {info['machineType'] or 'unknown'}", file=out)
+    print(f"GCP Status:   {info['status']}", file=out)
+    if info["tailscaleIp"]:
+        print(f"Tailscale IP: {info['tailscaleIp']}", file=out)
+        print(f"SSH (:{info['sshPort']}):   {_fmt_reach(info['sshReachable'])}", file=out)
+        print(f"Orca (:{info['orcaPort']}): {_fmt_reach(info['orcaReachable'])}", file=out)
+    else:
+        print("Tailscale IP: not configured", file=out)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    config_path = getattr(args, "config", None)
+
+    try:
+        if args.command == "ssh-proxy":
+            return do_ssh_proxy(
+                host=args.host,
+                port=args.port,
+                config_path=config_path,
+                timeout_seconds=args.timeout,
+                log=sys.stderr,
+            )
+
+        cfg = load_config(explicit_path=config_path)
+        client = ComputeClient(cfg)
+
+        if args.command == "status":
+            info = do_status(client)
+            if args.json:
+                print(json.dumps(info, indent=2, sort_keys=True))
+            else:
+                _print_status_human(info)
+            return 0
+        if args.command == "suspend":
+            do_suspend(client, wait=args.wait, log=sys.stdout)
+            return 0
+        if args.command == "resume":
+            do_resume(client, wait=args.wait, log=sys.stdout)
+            return 0
+        if args.command == "start":
+            do_start(client, wait=args.wait, log=sys.stdout)
+            return 0
+        if args.command == "stop":
+            do_stop(client, wait=args.wait, log=sys.stdout)
+            return 0
+        if args.command == "wake":
+            do_wake(
+                client=client,
+                wait_orca=args.wait_orca,
+                timeout_seconds=args.timeout,
+                log=sys.stdout,
+            )
+            return 0
+    except PowerError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("Interrupted.", file=sys.stderr)
+        return 130
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,1027 @@
+#!/usr/bin/env python3
+"""Smart idle watchdog for GCP Compute Engine VMs running Orca.
+
+Evaluates 5 independent activity signals without being fooled by persistent
+idle Orca WebSocket heartbeats, and suspends the VM after IDLE_TIMEOUT_MINUTES.
+Zero third-party Python dependencies (Python 3.9+ stdlib only).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+
+DEFAULT_CONFIG_PATH = "/etc/orca-gcp-suspend/config.env"
+DEFAULT_STATE_FILE = "/var/lib/orca-gcp-suspend/state.json"
+DEFAULT_INHIBIT_FILE = "/run/orca-gcp-suspend/inhibit"
+DEFAULT_POWER_BIN = "/usr/local/bin/orca-gcp-power"
+DEFAULT_DEV_PORT_RANGES = "3000-3999,4000-4999,5173-5199,8000-9999"
+DEFAULT_ACTIVE_PROCESS_PATTERNS = (
+    "codex,claude,antigravity,grok,opencode,aider,"
+    "next build,tsc,playwright,vitest,jest,cargo build,docker build,"
+    "npm (ci|install|run build),pnpm (install|build)"
+)
+
+BARE_LOGIN_SHELLS = frozenset(
+    {"sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "ash", "login"}
+)
+IGNORED_SEARCH_COMMS = frozenset({"grep", "egrep", "fgrep", "rg", "pgrep", "awk", "sed", "ps"})
+
+
+@dataclass
+class WatchdogConfig:
+    idle_timeout_minutes: float = 15.0
+    boot_grace_minutes: float = 5.0
+    resume_gap_seconds: float = 180.0
+    orca_user: str = "echo"
+    orca_port: int = 6768
+    dev_port_ranges: str = DEFAULT_DEV_PORT_RANGES
+    dev_traffic_min_bytes: int = 1024
+    tailscale_iface: str = "tailscale0"
+    tailscale_traffic_threshold_bytes: int = 131072
+    ssh_idle_minutes: float = 15.0
+    cpu_load_threshold: float = 0.75
+    active_process_patterns: str = DEFAULT_ACTIVE_PROCESS_PATTERNS
+    inhibit_file: str = DEFAULT_INHIBIT_FILE
+    state_file: str = DEFAULT_STATE_FILE
+    power_bin: str = DEFAULT_POWER_BIN
+    dry_run: bool = False
+    config_path: Optional[str] = None
+
+
+@dataclass
+class SystemProbes:
+    """Injectable system probes for clean testing and graceful degradation."""
+
+    now_fn: Callable[[], float] = time.time
+    proc_root: Path = Path("/proc")
+    dev_root: Path = Path("/dev")
+    sys_net_root: Path = Path("/sys/class/net")
+    run_cmd: Optional[Callable[[Sequence[str], float], Optional[Tuple[int, str, str]]]] = None
+    own_pid: int = field(default_factory=os.getpid)
+
+
+def parse_env_file(path: Path) -> Dict[str, str]:
+    """Parse a KEY=VALUE shell-style config file without executing it."""
+    values: Dict[str, str] = {}
+    with path.open("r", encoding="utf-8") as handle:
+        for raw_line in handle:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            if "=" not in line:
+                continue
+            key, raw_val = line.split("=", 1)
+            key = key.strip()
+            val = raw_val.strip()
+            if not key:
+                continue
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            else:
+                for idx, ch in enumerate(val):
+                    if ch == "#" and idx > 0 and val[idx - 1].isspace():
+                        val = val[:idx].rstrip()
+                        break
+            values[key] = val
+    return values
+
+
+def _parse_bool(raw: str, default: bool = False) -> bool:
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _parse_float(raw: str, default: float) -> float:
+    try:
+        return float(raw) if raw.strip() != "" else default
+    except ValueError:
+        return default
+
+
+def _parse_int(raw: str, default: int) -> int:
+    try:
+        return int(raw) if raw.strip() != "" else default
+    except ValueError:
+        return default
+
+
+def load_config(
+    explicit_path: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> WatchdogConfig:
+    """Load WatchdogConfig from config file plus environment overrides."""
+    env_map = os.environ if env is None else env
+    chosen_path: Optional[Path] = None
+
+    if explicit_path:
+        p = Path(os.path.expanduser(explicit_path))
+        if not p.is_file():
+            raise FileNotFoundError(f"Config file not found: {p}")
+        chosen_path = p
+    elif env_map.get("ORCA_GCP_SUSPEND_CONFIG", "").strip():
+        p = Path(os.path.expanduser(env_map["ORCA_GCP_SUSPEND_CONFIG"].strip()))
+        if not p.is_file():
+            raise FileNotFoundError(f"Config file not found: {p}")
+        chosen_path = p
+    else:
+        default_p = Path(DEFAULT_CONFIG_PATH)
+        if default_p.is_file():
+            chosen_path = default_p
+
+    merged: Dict[str, str] = {}
+    if chosen_path is not None:
+        merged.update(parse_env_file(chosen_path))
+
+    keys = (
+        "IDLE_TIMEOUT_MINUTES",
+        "BOOT_GRACE_MINUTES",
+        "RESUME_GAP_SECONDS",
+        "ORCA_USER",
+        "ORCA_PORT",
+        "DEV_PORT_RANGES",
+        "DEV_TRAFFIC_MIN_BYTES",
+        "TAILSCALE_IFACE",
+        "TAILSCALE_TRAFFIC_THRESHOLD_BYTES",
+        "SSH_IDLE_MINUTES",
+        "CPU_LOAD_THRESHOLD",
+        "ACTIVE_PROCESS_PATTERNS",
+        "INHIBIT_FILE",
+        "STATE_FILE",
+        "POWER_BIN",
+        "DRY_RUN",
+    )
+    for k in keys:
+        if k in env_map and env_map[k] != "":
+            merged[k] = env_map[k]
+
+    return WatchdogConfig(
+        idle_timeout_minutes=_parse_float(merged.get("IDLE_TIMEOUT_MINUTES", ""), 15.0),
+        boot_grace_minutes=_parse_float(merged.get("BOOT_GRACE_MINUTES", ""), 5.0),
+        resume_gap_seconds=_parse_float(merged.get("RESUME_GAP_SECONDS", ""), 180.0),
+        orca_user=merged.get("ORCA_USER", "echo").strip() or "echo",
+        orca_port=_parse_int(merged.get("ORCA_PORT", ""), 6768),
+        dev_port_ranges=merged.get("DEV_PORT_RANGES", DEFAULT_DEV_PORT_RANGES).strip(),
+        dev_traffic_min_bytes=_parse_int(merged.get("DEV_TRAFFIC_MIN_BYTES", ""), 1024),
+        tailscale_iface=merged.get("TAILSCALE_IFACE", "tailscale0").strip() or "tailscale0",
+        tailscale_traffic_threshold_bytes=_parse_int(
+            merged.get("TAILSCALE_TRAFFIC_THRESHOLD_BYTES", ""), 131072
+        ),
+        ssh_idle_minutes=_parse_float(merged.get("SSH_IDLE_MINUTES", ""), 15.0),
+        cpu_load_threshold=_parse_float(merged.get("CPU_LOAD_THRESHOLD", ""), 0.75),
+        active_process_patterns=merged.get(
+            "ACTIVE_PROCESS_PATTERNS", DEFAULT_ACTIVE_PROCESS_PATTERNS
+        ),
+        inhibit_file=os.path.expanduser(
+            merged.get("INHIBIT_FILE", DEFAULT_INHIBIT_FILE).strip() or DEFAULT_INHIBIT_FILE
+        ),
+        state_file=os.path.expanduser(
+            merged.get("STATE_FILE", DEFAULT_STATE_FILE).strip() or DEFAULT_STATE_FILE
+        ),
+        power_bin=os.path.expanduser(
+            merged.get("POWER_BIN", DEFAULT_POWER_BIN).strip() or DEFAULT_POWER_BIN
+        ),
+        dry_run=_parse_bool(merged.get("DRY_RUN", "false"), False),
+        config_path=str(chosen_path) if chosen_path else None,
+    )
+
+
+def _default_run_cmd(
+    cmd: Sequence[str], timeout: float = 3.0
+) -> Optional[Tuple[int, str, str]]:
+    try:
+        proc = subprocess.run(
+            list(cmd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            check=False,
+        )
+        return (
+            proc.returncode,
+            proc.stdout.decode("utf-8", errors="replace"),
+            proc.stderr.decode("utf-8", errors="replace"),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _exec_cmd(
+    probes: SystemProbes, cmd: Sequence[str], timeout: float = 3.0
+) -> Optional[Tuple[int, str, str]]:
+    runner = probes.run_cmd or _default_run_cmd
+    return runner(cmd, timeout)
+
+
+def load_state(state_file: Path) -> Dict[str, Any]:
+    if not state_file.is_file():
+        return {}
+    try:
+        with state_file.open("r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state_file: Path, state: Mapping[str, Any]) -> None:
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".state-", suffix=".tmp", dir=str(state_file.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(state, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        os.replace(tmp_name, str(state_file))
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def parse_port_ranges(spec: str) -> List[Tuple[int, int]]:
+    """Parse '3000-3999,5173,8000-9999' into a list of inclusive (lo, hi) tuples."""
+    ranges: List[Tuple[int, int]] = []
+    for item in spec.split(","):
+        part = item.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo_s, hi_s = part.split("-", 1)
+            try:
+                lo, hi = int(lo_s.strip()), int(hi_s.strip())
+                if lo <= hi:
+                    ranges.append((lo, hi))
+            except ValueError:
+                continue
+        else:
+            try:
+                p = int(part)
+                ranges.append((p, p))
+            except ValueError:
+                continue
+    return ranges
+
+
+def port_in_ranges(port: int, ranges: Sequence[Tuple[int, int]]) -> bool:
+    return any(lo <= port <= hi for lo, hi in ranges)
+
+
+def read_uptime_seconds(proc_root: Path) -> Optional[float]:
+    uptime_path = proc_root / "uptime"
+    try:
+        text = uptime_path.read_text(encoding="utf-8").strip()
+        return float(text.split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+# --- Check 1: Inhibit lockfile ---
+
+def check_inhibit(inhibit_file: Path, now: float) -> Dict[str, Any]:
+    if not inhibit_file.is_file():
+        return {"active": False, "mode": "none", "remainingSeconds": 0}
+    try:
+        raw = inhibit_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return {"active": False, "mode": "unreadable", "remainingSeconds": 0}
+    if not raw:
+        return {"active": False, "mode": "empty", "remainingSeconds": 0}
+    first_line = raw.splitlines()[0].strip()
+    if first_line.lower() == "forever":
+        return {"active": True, "mode": "forever", "remainingSeconds": None, "detail": "inhibit:forever"}
+    try:
+        until_ts = float(first_line)
+    except ValueError:
+        return {"active": False, "mode": "invalid", "remainingSeconds": 0}
+    remaining = until_ts - now
+    if remaining > 0:
+        return {
+            "active": True,
+            "mode": "until",
+            "untilTs": until_ts,
+            "remainingSeconds": int(remaining),
+            "detail": f"inhibit:{int(remaining)}s_left",
+        }
+    return {"active": False, "mode": "expired", "untilTs": until_ts, "remainingSeconds": 0}
+
+
+# --- Check 2: Orca sessions, coding agents, builds, and orca-terminal-host children ---
+
+def _read_proc_table(proc_root: Path) -> Dict[int, Dict[str, Any]]:
+    """Read pid -> {pid, ppid, comm, cmdline} from /proc."""
+    procs: Dict[int, Dict[str, Any]] = {}
+    if not proc_root.is_dir():
+        return procs
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return procs
+
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        comm = ""
+        ppid = 0
+        cmdline = ""
+
+        try:
+            stat_text = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+            lparen = stat_text.find("(")
+            rparen = stat_text.rfind(")")
+            if lparen != -1 and rparen != -1 and rparen > lparen:
+                comm = stat_text[lparen + 1 : rparen]
+                rest = stat_text[rparen + 2 :].split()
+                if len(rest) >= 2:
+                    ppid = int(rest[1])
+        except (OSError, ValueError):
+            pass
+
+        try:
+            raw_cmd = (entry / "cmdline").read_bytes()
+            if raw_cmd:
+                parts = [p.decode("utf-8", errors="replace") for p in raw_cmd.split(b"\x00") if p]
+                cmdline = " ".join(parts)
+        except OSError:
+            pass
+
+        if not comm and cmdline:
+            comm = os.path.basename(cmdline.split()[0])
+        if comm or cmdline:
+            procs[pid] = {"pid": pid, "ppid": ppid, "comm": comm, "cmdline": cmdline}
+    return procs
+
+
+def _compile_patterns(pattern_csv: str) -> List[Tuple[str, re.Pattern]]:
+    compiled: List[Tuple[str, re.Pattern]] = []
+    for raw in pattern_csv.split(","):
+        pat = raw.strip()
+        if not pat:
+            continue
+        try:
+            compiled.append((pat, re.compile(pat, re.IGNORECASE)))
+        except re.error:
+            continue
+    return compiled
+
+
+def _normalize_shell_name(name: str) -> str:
+    return os.path.basename(name).lstrip("-").lower()
+
+
+def _is_grep_or_self(proc: Mapping[str, Any], own_pid: int) -> bool:
+    if proc["pid"] == own_pid:
+        return True
+    comm = _normalize_shell_name(str(proc["comm"]))
+    cmdline = str(proc["cmdline"])
+    if "orca-idle-watchdog" in cmdline:
+        return True
+    if comm in IGNORED_SEARCH_COMMS:
+        return True
+    # Exclude shell wrappers solely invoking grep/pgrep
+    if comm in BARE_LOGIN_SHELLS and re.search(r"\b(grep|egrep|fgrep|pgrep|rg)\b", cmdline):
+        return True
+    return False
+
+
+def _query_orca_cli_active(cfg: WatchdogConfig, probes: SystemProbes) -> Optional[str]:
+    """Optional, non-fatal check via `orca` CLI for running agent turns."""
+    orca_bin = shutil.which("orca")
+    if not orca_bin:
+        for candidate in (
+            "/usr/local/bin/orca",
+            "/usr/bin/orca",
+            f"/home/{cfg.orca_user}/.local/bin/orca",
+        ):
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                orca_bin = candidate
+                break
+    if not orca_bin and probes.run_cmd is None:
+        return None
+
+    orca_exec = orca_bin or "orca"
+    if os.geteuid() == 0 and cfg.orca_user and cfg.orca_user != "root":
+        cmd: Sequence[str] = ["su", "-s", "/bin/sh", cfg.orca_user, "-c", f"{orca_exec} status --json"]
+    else:
+        cmd = [orca_exec, "status", "--json"]
+
+    res = _exec_cmd(probes, cmd, timeout=3.0)
+    if res is None or res[0] != 0 or not res[1].strip():
+        return None
+    try:
+        data = json.loads(res[1])
+    except ValueError:
+        return None
+
+    def _has_running(obj: Any) -> bool:
+        if isinstance(obj, dict):
+            for k in ("activeTurns", "runningAgents", "runningSessions", "busyCount"):
+                val = obj.get(k)
+                if isinstance(val, int) and val > 0:
+                    return True
+            state = str(obj.get("state") or obj.get("status") or "").lower()
+            if state in ("running", "working", "busy", "streaming", "in_progress"):
+                return True
+            for v in obj.values():
+                if _has_running(v):
+                    return True
+        elif isinstance(obj, list):
+            return any(_has_running(item) for item in obj)
+        return False
+
+    if _has_running(data):
+        return "orca_cli:active_turn"
+    return None
+
+
+def check_processes_and_orca(cfg: WatchdogConfig, probes: SystemProbes) -> Dict[str, Any]:
+    procs = _read_proc_table(probes.proc_root)
+    compiled = _compile_patterns(cfg.active_process_patterns)
+    matches: List[str] = []
+
+    # 2a. Pattern match across /proc
+    for proc in procs.values():
+        if _is_grep_or_self(proc, probes.own_pid):
+            continue
+        target = proc["cmdline"] or proc["comm"]
+        if not target:
+            continue
+        for pat_str, regex in compiled:
+            if regex.search(target):
+                matches.append(f"proc:{pat_str}(pid={proc['pid']})")
+                break
+
+    # 2b. Non-idle descendants of orca-terminal-host
+    children_map: Dict[int, List[int]] = {}
+    terminal_hosts: List[int] = []
+    for pid, proc in procs.items():
+        children_map.setdefault(proc["ppid"], []).append(pid)
+        if "orca-terminal-host" in proc["comm"] or "orca-terminal-host" in proc["cmdline"]:
+            terminal_hosts.append(pid)
+
+    visited: Set[int] = set()
+    stack = list(terminal_hosts)
+    terminal_active: List[str] = []
+    while stack:
+        parent_pid = stack.pop()
+        for child_pid in children_map.get(parent_pid, []):
+            if child_pid in visited:
+                continue
+            visited.add(child_pid)
+            child = procs[child_pid]
+            if _is_grep_or_self(child, probes.own_pid):
+                continue
+            shell_name = _normalize_shell_name(child["comm"])
+            if shell_name in BARE_LOGIN_SHELLS:
+                # Bare login shell itself is idle, but walk its children!
+                stack.append(child_pid)
+            else:
+                terminal_active.append(f"orca_pty:{child['comm']}(pid={child_pid})")
+                stack.append(child_pid)
+
+    # 2c. Optional orca CLI query
+    orca_cli_signal = _query_orca_cli_active(cfg, probes)
+
+    reasons = matches[:5] + terminal_active[:5]
+    if orca_cli_signal:
+        reasons.append(orca_cli_signal)
+
+    return {
+        "active": bool(reasons),
+        "matchedProcesses": matches,
+        "orcaTerminalChildren": terminal_active,
+        "orcaCli": orca_cli_signal,
+        "detail": reasons[0] if reasons else None,
+    }
+
+
+# --- Check 3: Interactive SSH / TTY activity ---
+
+def _parse_who_idle_seconds(idle_token: str) -> Optional[float]:
+    tok = idle_token.strip()
+    if tok == ".":
+        return 0.0
+    if tok.lower() == "old":
+        return 86400.0 * 2
+    if ":" in tok:
+        parts = tok.split(":", 1)
+        try:
+            hours, mins = int(parts[0]), int(parts[1])
+            return float(hours * 3600 + mins * 60)
+        except ValueError:
+            return None
+    return None
+
+
+def check_ssh_tty_activity(cfg: WatchdogConfig, probes: SystemProbes, now: float) -> Dict[str, Any]:
+    max_idle_sec = cfg.ssh_idle_minutes * 60.0
+    active_ttys: List[str] = []
+    inspected_ttys: Set[str] = set()
+
+    # Prefer `who -u` to find real interactive login sessions
+    res = _exec_cmd(probes, ["who", "-u"], timeout=3.0)
+    if res is not None and res[0] == 0:
+        for line in res[1].splitlines():
+            cols = line.split()
+            if len(cols) < 5:
+                continue
+            tty = cols[1]
+            if not (tty.startswith("pts/") or tty.startswith("tty")):
+                continue
+            inspected_ttys.add(tty)
+            dev_path = probes.dev_root / tty
+            idle_sec: Optional[float] = None
+            if dev_path.exists():
+                try:
+                    idle_sec = max(0.0, now - dev_path.stat().st_mtime)
+                except OSError:
+                    idle_sec = None
+            if idle_sec is None:
+                # Fallback to who -u idle column (usually column index 4)
+                for candidate_col in cols[2:6]:
+                    parsed = _parse_who_idle_seconds(candidate_col)
+                    if parsed is not None:
+                        idle_sec = parsed
+                        break
+            if idle_sec is not None and idle_sec <= max_idle_sec:
+                active_ttys.append(f"{tty}(idle={int(idle_sec)}s)")
+
+    # Fallback: if `who -u` returned nothing (e.g. utmp disabled or tool absent), scan /dev/pts/*
+    if not inspected_ttys:
+        pts_dir = probes.dev_root / "pts"
+        if pts_dir.is_dir():
+            try:
+                for entry in pts_dir.iterdir():
+                    if not entry.name.isdigit():
+                        continue
+                    try:
+                        idle_sec = max(0.0, now - entry.stat().st_mtime)
+                    except OSError:
+                        continue
+                    if idle_sec <= max_idle_sec:
+                        active_ttys.append(f"pts/{entry.name}(idle={int(idle_sec)}s)")
+            except OSError:
+                pass
+
+    return {
+        "active": bool(active_ttys),
+        "activeTtys": active_ttys,
+        "detail": f"ssh_tty:{active_ttys[0]}" if active_ttys else None,
+    }
+
+
+# --- Check 4: Project dev server & Tailscale traffic ---
+
+def _extract_host_port(endpoint: str) -> Tuple[str, Optional[int]]:
+    """Parse IPv4/IPv6 ss endpoint such as 100.64.0.10:3000 or [::ffff:100.64.0.10]:5173."""
+    ep = endpoint.strip()
+    if not ep:
+        return "", None
+    if ep.startswith("["):
+        rbracket = ep.rfind("]")
+        if rbracket != -1 and rbracket + 2 <= len(ep) and ep[rbracket + 1] == ":":
+            host = ep[1:rbracket]
+            port_s = ep[rbracket + 2 :]
+            try:
+                return host, int(port_s)
+            except ValueError:
+                return host, None
+    if ":" in ep:
+        host, port_s = ep.rsplit(":", 1)
+        try:
+            return host, int(port_s)
+        except ValueError:
+            return host, None
+    return ep, None
+
+
+_RE_BYTES_RECEIVED = re.compile(r"\bbytes_received:(\d+)")
+_RE_BYTES_SENT = re.compile(r"\bbytes_sent:(\d+)")
+_RE_BYTES_ACKED = re.compile(r"\bbytes_acked:(\d+)")
+
+
+def parse_ss_dev_sockets(
+    ss_output: str,
+    dev_ranges: Sequence[Tuple[int, int]],
+    excluded_ports: Set[int],
+) -> Dict[str, int]:
+    """Parse `ss -tin state established` into {socket_key: total_bytes} for dev ports."""
+    sockets: Dict[str, int] = {}
+    current_key: Optional[str] = None
+
+    for raw_line in ss_output.splitlines():
+        if not raw_line.strip():
+            continue
+        if raw_line.startswith("Recv-Q") or raw_line.startswith("State"):
+            current_key = None
+            continue
+
+        if raw_line[0].isspace():
+            # TCP info line for the preceding socket
+            if current_key is None:
+                continue
+            m_rx = _RE_BYTES_RECEIVED.search(raw_line)
+            m_tx = _RE_BYTES_SENT.search(raw_line)
+            m_ack = _RE_BYTES_ACKED.search(raw_line)
+            rx = int(m_rx.group(1)) if m_rx else 0
+            if m_tx:
+                tx = int(m_tx.group(1))
+            elif m_ack:
+                tx = int(m_ack.group(1))
+            else:
+                tx = 0
+            sockets[current_key] = rx + tx
+            current_key = None
+            continue
+
+        parts = raw_line.split()
+        # Expected columns: Recv-Q Send-Q Local Peer [...]
+        if len(parts) < 4:
+            current_key = None
+            continue
+        local_ep = parts[2]
+        peer_ep = parts[3]
+        _, local_port = _extract_host_port(local_ep)
+        if local_port is None:
+            current_key = None
+            continue
+        if local_port in excluded_ports or not port_in_ranges(local_port, dev_ranges):
+            current_key = None
+            continue
+        current_key = f"{local_ep}->{peer_ep}"
+        sockets[current_key] = 0
+
+    return sockets
+
+
+def check_dev_traffic(
+    cfg: WatchdogConfig,
+    probes: SystemProbes,
+    prev_sockets: Optional[Mapping[str, int]],
+) -> Dict[str, Any]:
+    dev_ranges = parse_port_ranges(cfg.dev_port_ranges)
+    excluded = {cfg.orca_port, 22}
+    res = _exec_cmd(probes, ["ss", "-tin", "state", "established"], timeout=3.0)
+    if res is None or res[0] != 0:
+        return {
+            "active": False,
+            "available": False,
+            "deltaBytes": 0,
+            "newSockets": 0,
+            "sockets": {},
+            "detail": None,
+        }
+
+    current_sockets = parse_ss_dev_sockets(res[1], dev_ranges, excluded)
+    delta_bytes = 0
+    new_sockets = 0
+
+    if prev_sockets is not None:
+        for sock_key, cur_bytes in current_sockets.items():
+            if sock_key not in prev_sockets:
+                new_sockets += 1
+                delta_bytes += cur_bytes
+            else:
+                prev_b = int(prev_sockets[sock_key])
+                if cur_bytes >= prev_b:
+                    delta_bytes += cur_bytes - prev_b
+                else:
+                    # Port/4-tuple reused with reset counters
+                    delta_bytes += cur_bytes
+
+    active = prev_sockets is not None and delta_bytes >= cfg.dev_traffic_min_bytes
+    detail = f"dev_traffic:{delta_bytes}B(new={new_sockets})" if active else None
+    return {
+        "active": active,
+        "available": True,
+        "deltaBytes": delta_bytes,
+        "newSockets": new_sockets,
+        "sockets": current_sockets,
+        "detail": detail,
+    }
+
+
+def check_tailscale_traffic(
+    cfg: WatchdogConfig,
+    probes: SystemProbes,
+    prev_total_bytes: Optional[int],
+) -> Dict[str, Any]:
+    stats_dir = probes.sys_net_root / cfg.tailscale_iface / "statistics"
+    rx_path = stats_dir / "rx_bytes"
+    tx_path = stats_dir / "tx_bytes"
+    try:
+        rx = int(rx_path.read_text(encoding="utf-8").strip())
+        tx = int(tx_path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return {
+            "active": False,
+            "available": False,
+            "totalBytes": None,
+            "deltaBytes": 0,
+            "detail": None,
+        }
+
+    total = rx + tx
+    delta = 0
+    if prev_total_bytes is not None and total >= prev_total_bytes:
+        delta = total - prev_total_bytes
+
+    active = prev_total_bytes is not None and delta >= cfg.tailscale_traffic_threshold_bytes
+    detail = f"tailscale_traffic:{delta}B" if active else None
+    return {
+        "active": active,
+        "available": True,
+        "totalBytes": total,
+        "deltaBytes": delta,
+        "detail": detail,
+    }
+
+
+# --- Check 5: CPU load floor ---
+
+def check_cpu_load(cfg: WatchdogConfig, probes: SystemProbes) -> Dict[str, Any]:
+    loadavg_path = probes.proc_root / "loadavg"
+    try:
+        raw = loadavg_path.read_text(encoding="utf-8").strip()
+        load1 = float(raw.split()[0])
+    except (OSError, ValueError, IndexError):
+        return {"active": False, "available": False, "load1": None, "detail": None}
+
+    active = load1 >= cfg.cpu_load_threshold
+    return {
+        "active": active,
+        "available": True,
+        "load1": load1,
+        "detail": f"cpu_load:{load1:.2f}" if active else None,
+    }
+
+
+# --- Core Evaluation ---
+
+def evaluate_idle(
+    cfg: WatchdogConfig,
+    state: Mapping[str, Any],
+    probes: Optional[SystemProbes] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Evaluate all 5 signals and return (report, next_state) without side effects."""
+    p = probes or SystemProbes()
+    now = float(p.now_fn())
+
+    prev_tick_ts = state.get("last_tick_ts")
+    prev_active_ts = state.get("last_active_ts")
+    prev_sockets = state.get("dev_sockets") if isinstance(state.get("dev_sockets"), dict) else None
+    prev_ts_bytes = state.get("tailscale_bytes") if isinstance(state.get("tailscale_bytes"), int) else None
+
+    resumed_reset = False
+    boot_grace = False
+    reasons: List[str] = []
+
+    # Detect resume from suspend (wall-clock gap > RESUME_GAP_SECONDS)
+    if isinstance(prev_tick_ts, (int, float)) and (now - float(prev_tick_ts)) > cfg.resume_gap_seconds:
+        resumed_reset = True
+        reasons.append(f"resume_gap:{int(now - float(prev_tick_ts))}s")
+        # Reset traffic baselines across suspend/resume gap
+        prev_sockets = None
+        prev_ts_bytes = None
+
+    # Boot grace period
+    uptime_sec = read_uptime_seconds(p.proc_root)
+    if uptime_sec is not None and uptime_sec < (cfg.boot_grace_minutes * 60.0):
+        boot_grace = True
+        reasons.append(f"boot_grace:uptime={int(uptime_sec)}s")
+
+    # 1. Inhibit lockfile
+    inhibit_sig = check_inhibit(Path(cfg.inhibit_file), now)
+    if inhibit_sig["active"] and inhibit_sig.get("detail"):
+        reasons.append(str(inhibit_sig["detail"]))
+
+    # 2. Orca sessions + active coding agents & builds
+    proc_sig = check_processes_and_orca(cfg, p)
+    if proc_sig["active"] and proc_sig.get("detail"):
+        reasons.append(str(proc_sig["detail"]))
+
+    # 3. Interactive SSH / TTY activity
+    ssh_sig = check_ssh_tty_activity(cfg, p, now)
+    if ssh_sig["active"] and ssh_sig.get("detail"):
+        reasons.append(str(ssh_sig["detail"]))
+
+    # 4. Project dev server & Tailscale traffic
+    dev_sig = check_dev_traffic(cfg, p, prev_sockets)
+    if dev_sig["active"] and dev_sig.get("detail"):
+        reasons.append(str(dev_sig["detail"]))
+
+    ts_sig = check_tailscale_traffic(cfg, p, prev_ts_bytes)
+    if ts_sig["active"] and ts_sig.get("detail"):
+        reasons.append(str(ts_sig["detail"]))
+
+    # 5. CPU load floor
+    cpu_sig = check_cpu_load(cfg, p)
+    if cpu_sig["active"] and cpu_sig.get("detail"):
+        reasons.append(str(cpu_sig["detail"]))
+
+    is_active = bool(reasons)
+
+    # Compute idle elapsed time
+    if is_active:
+        last_active_ts = now
+    elif isinstance(prev_active_ts, (int, float)) and float(prev_active_ts) <= now:
+        last_active_ts = float(prev_active_ts)
+    else:
+        # First run ever (or clock jumped backwards): start idle window from now
+        last_active_ts = now
+
+    idle_seconds = max(0.0, now - last_active_ts)
+    timeout_seconds = max(0.0, cfg.idle_timeout_minutes * 60.0)
+    remaining_seconds = max(0.0, timeout_seconds - idle_seconds)
+    should_suspend = (not is_active) and (idle_seconds >= timeout_seconds)
+
+    next_state: Dict[str, Any] = {
+        "last_tick_ts": now,
+        "last_active_ts": last_active_ts,
+        "dev_sockets": dev_sig["sockets"] if dev_sig["available"] else (prev_sockets or {}),
+        "tailscale_bytes": ts_sig["totalBytes"] if ts_sig["available"] else prev_ts_bytes,
+        "last_reasons": reasons,
+    }
+
+    report: Dict[str, Any] = {
+        "timestamp": now,
+        "active": is_active,
+        "shouldSuspend": should_suspend,
+        "dryRun": cfg.dry_run,
+        "resumedReset": resumed_reset,
+        "bootGrace": boot_grace,
+        "uptimeSeconds": uptime_sec,
+        "idleSeconds": int(idle_seconds),
+        "timeoutSeconds": int(timeout_seconds),
+        "remainingSeconds": int(remaining_seconds),
+        "reasons": reasons,
+        "signals": {
+            "inhibit": inhibit_sig,
+            "processes": proc_sig,
+            "sshTty": ssh_sig,
+            "devTraffic": {
+                "active": dev_sig["active"],
+                "available": dev_sig["available"],
+                "deltaBytes": dev_sig["deltaBytes"],
+                "newSockets": dev_sig["newSockets"],
+                "socketCount": len(dev_sig["sockets"]),
+            },
+            "tailscaleTraffic": {
+                "active": ts_sig["active"],
+                "available": ts_sig["available"],
+                "deltaBytes": ts_sig["deltaBytes"],
+                "totalBytes": ts_sig["totalBytes"],
+            },
+            "cpuLoad": cpu_sig,
+        },
+    }
+    return report, next_state
+
+
+def _format_status_human(report: Mapping[str, Any]) -> str:
+    state_label = "ACTIVE" if report["active"] else ("IDLE (READY TO SUSPEND)" if report["shouldSuspend"] else "IDLE")
+    inhibit = report["signals"]["inhibit"]
+    if inhibit["active"]:
+        if inhibit["mode"] == "forever":
+            inhibit_str = "forever"
+        else:
+            inhibit_str = f"active ({inhibit['remainingSeconds']}s remaining)"
+    else:
+        inhibit_str = "inactive"
+
+    lines = [
+        f"State:            {state_label}",
+        f"Idle Elapsed:     {report['idleSeconds']}s / {report['timeoutSeconds']}s",
+        f"Time To Suspend:  {report['remainingSeconds']}s",
+        f"Inhibit:          {inhibit_str}",
+        f"Dry Run:          {report['dryRun']}",
+        f"Active Signals:   {', '.join(report['reasons']) if report['reasons'] else 'none'}",
+        f"CPU Load (1m):    {report['signals']['cpuLoad']['load1']}",
+        f"Dev Traffic:      {report['signals']['devTraffic']['deltaBytes']}B delta ({report['signals']['devTraffic']['socketCount']} sockets)",
+        f"Tailscale Delta:  {report['signals']['tailscaleTraffic']['deltaBytes']}B",
+    ]
+    return "\n".join(lines)
+
+
+def _format_tick_line(report: Mapping[str, Any], action: str) -> str:
+    reasons = ",".join(report["reasons"]) if report["reasons"] else "none"
+    return (
+        f"action={action} active={str(report['active']).lower()} "
+        f"idle={report['idleSeconds']}s/{report['timeoutSeconds']}s "
+        f"remaining={report['remainingSeconds']}s reasons=[{reasons}]"
+    )
+
+
+def run_watchdog(
+    cfg: WatchdogConfig,
+    status_mode: bool = False,
+    json_output: bool = False,
+    dry_run_flag: bool = False,
+    probes: Optional[SystemProbes] = None,
+    suspend_fn: Optional[Callable[[Sequence[str]], int]] = None,
+    out: Any = None,
+) -> int:
+    stream = sys.stdout if out is None else out
+    p = probes or SystemProbes()
+    effective_dry_run = cfg.dry_run or dry_run_flag
+    state_path = Path(cfg.state_file)
+    state = load_state(state_path)
+
+    report, next_state = evaluate_idle(cfg, state, probes=p)
+    report["dryRun"] = effective_dry_run
+
+    if status_mode:
+        if json_output:
+            print(json.dumps(report, indent=2, sort_keys=True), file=stream)
+        else:
+            print(_format_status_human(report), file=stream)
+        return 0
+
+    # Persist state BEFORE invoking suspend so resume_gap detection sees exact pre-suspend tick
+    save_state(state_path, next_state)
+
+    if report["shouldSuspend"]:
+        cmd: List[str] = [cfg.power_bin]
+        if cfg.config_path:
+            cmd.extend(["--config", cfg.config_path])
+        cmd.append("suspend")
+
+        if effective_dry_run:
+            print(_format_tick_line(report, "dry_run_suspend") + f" cmd={' '.join(cmd)}", file=stream)
+            return 0
+
+        print(_format_tick_line(report, "suspend"), file=stream, flush=True)
+        if suspend_fn is not None:
+            return suspend_fn(cmd)
+        proc = subprocess.run(cmd, check=False)
+        return proc.returncode
+
+    action = "active" if report["active"] else "idle"
+    print(_format_tick_line(report, action), file=stream)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="orca-idle-watchdog",
+        description="Evaluate VM activity signals and auto-suspend GCP VM when idle.",
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        help=f"Path to config.env (default: {DEFAULT_CONFIG_PATH})",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Evaluate and print what would happen without calling suspend",
+    )
+    parser.add_argument(
+        "--status",
+        action="store_true",
+        help="Show current activity signals, idle timer, and inhibit state without mutating state",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Format --status output as JSON",
+    )
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        cfg = load_config(explicit_path=args.config)
+        return run_watchdog(
+            cfg=cfg,
+            status_mode=args.status,
+            json_output=args.json,
+            dry_run_flag=args.dry_run,
+        )
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

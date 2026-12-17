@@ -1,0 +1,17 @@
+[Unit]
+Description=Orca GCP VM Idle Watchdog
+Documentation=https://github.com/miketaheny/orca-gcp-suspend
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/orca-idle-watchdog
+RuntimeDirectory=orca-gcp-suspend
+RuntimeDirectoryMode=0775
+RuntimeDirectoryPreserve=yes
+StateDirectory=orca-gcp-suspend
+StateDirectoryMode=0750
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=60

@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# Manage the orca-idle-watchdog suspend inhibit lockfile.
+# Usage:
+#   orca-suspend-inhibit <duration|forever>   (e.g. 45m, 2h, 1h30m, 1d, forever)
+#   orca-suspend-inhibit status
+#   orca-suspend-inhibit off
+
+set -euo pipefail
+
+CONFIG_FILE="${ORCA_GCP_SUSPEND_CONFIG:-/etc/orca-gcp-suspend/config.env}"
+DEFAULT_INHIBIT_FILE="/run/orca-gcp-suspend/inhibit"
+
+resolve_inhibit_file() {
+  if [[ -n "${INHIBIT_FILE:-}" ]]; then
+    printf '%s\n' "${INHIBIT_FILE}"
+    return
+  fi
+  if [[ -r "${CONFIG_FILE}" ]]; then
+    local val
+    val="$(awk -F= '/^[[:space:]]*(export[[:space:]]+)?INHIBIT_FILE[[:space:]]*=/ {
+      sub(/^[^=]*=/, "");
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "");
+      gsub(/^["'"'"']|["'"'"']$/, "");
+      print;
+    }' "${CONFIG_FILE}" | tail -n 1)"
+    if [[ -n "${val}" ]]; then
+      printf '%s\n' "${val}"
+      return
+    fi
+  fi
+  printf '%s\n' "${DEFAULT_INHIBIT_FILE}"
+}
+
+usage() {
+  cat <<'EOF'
+Usage:
+  orca-suspend-inhibit <duration>   Block auto-suspend (e.g. 30m, 2h, 1h30m, 1d, forever)
+  orca-suspend-inhibit status       Show current inhibit state
+  orca-suspend-inhibit off          Remove inhibit lock and re-enable auto-suspend
+EOF
+}
+
+parse_duration_seconds() {
+  local raw="$1"
+  local rest="${raw}"
+  local total=0
+  local matched=0
+
+  if [[ "${raw}" =~ ^[0-9]+$ ]]; then
+    # Plain number treated as minutes for convenience
+    printf '%d\n' "$((raw * 60))"
+    return 0
+  fi
+
+  while [[ -n "${rest}" ]]; do
+    if [[ "${rest}" =~ ^([0-9]+)([smhdSMHD])(.*)$ ]]; then
+      local num="${BASH_REMATCH[1]}"
+      local unit="${BASH_REMATCH[2]}"
+      rest="${BASH_REMATCH[3]}"
+      matched=1
+      case "${unit}" in
+        s|S) total=$((total + num)) ;;
+        m|M) total=$((total + num * 60)) ;;
+        h|H) total=$((total + num * 3600)) ;;
+        d|D) total=$((total + num * 86400)) ;;
+      esac
+    else
+      return 1
+    fi
+  done
+
+  if [[ "${matched}" -eq 0 || "${total}" -le 0 ]]; then
+    return 1
+  fi
+  printf '%d\n' "${total}"
+}
+
+format_remaining() {
+  local secs="$1"
+  local h=$((secs / 3600))
+  local m=$(((secs % 3600) / 60))
+  local s=$((secs % 60))
+  if [[ "${h}" -gt 0 ]]; then
+    printf '%dh%02dm%02ds' "${h}" "${m}" "${s}"
+  elif [[ "${m}" -gt 0 ]]; then
+    printf '%dm%02ds' "${m}" "${s}"
+  else
+    printf '%ds' "${s}"
+  fi
+}
+
+cmd_status() {
+  local target="$1"
+  if [[ ! -f "${target}" ]]; then
+    echo "Inhibit: inactive"
+    return 0
+  fi
+  local content
+  content="$(head -n 1 "${target}" | tr -d '[:space:]')"
+  if [[ -z "${content}" ]]; then
+    echo "Inhibit: inactive (empty lockfile)"
+    return 0
+  fi
+  if [[ "${content}" == "forever" || "${content}" == "FOREVER" ]]; then
+    echo "Inhibit: active (forever) [${target}]"
+    return 0
+  fi
+  if [[ "${content}" =~ ^[0-9]+$ ]]; then
+    local now remaining
+    now="$(date +%s)"
+    remaining=$((content - now))
+    if [[ "${remaining}" -gt 0 ]]; then
+      echo "Inhibit: active ($(format_remaining "${remaining}") remaining, until epoch ${content}) [${target}]"
+    else
+      echo "Inhibit: expired (ended $(( -remaining ))s ago) [${target}]"
+    fi
+    return 0
+  fi
+  echo "Inhibit: invalid content in ${target}"
+  return 1
+}
+
+cmd_off() {
+  local target="$1"
+  if [[ -e "${target}" ]]; then
+    rm -f "${target}"
+    echo "Inhibit removed: auto-suspend re-enabled."
+  else
+    echo "Inhibit was not active."
+  fi
+}
+
+cmd_set() {
+  local target="$1"
+  local spec="$2"
+  local dir
+  dir="$(dirname "${target}")"
+  mkdir -p "${dir}"
+
+  if [[ "${spec}" == "forever" || "${spec}" == "FOREVER" ]]; then
+    printf 'forever\n' > "${target}"
+    echo "Inhibit enabled: forever (${target})"
+    return 0
+  fi
+
+  local seconds
+  if ! seconds="$(parse_duration_seconds "${spec}")"; then
+    echo "Error: invalid duration '${spec}'. Examples: 45m, 2h, 1h30m, 1d, forever" >&2
+    return 1
+  fi
+
+  local now until
+  now="$(date +%s)"
+  until=$((now + seconds))
+  printf '%s\n' "${until}" > "${target}"
+  echo "Inhibit enabled for $(format_remaining "${seconds}") (until epoch ${until}) [${target}]"
+}
+
+main() {
+  if [[ $# -lt 1 ]]; then
+    usage >&2
+    exit 1
+  fi
+
+  local target
+  target="$(resolve_inhibit_file)"
+
+  case "$1" in
+    -h|--help)
+      usage
+      ;;
+    status)
+      cmd_status "${target}"
+      ;;
+    off|clear|disable)
+      cmd_off "${target}"
+      ;;
+    *)
+      cmd_set "${target}" "$1"
+      ;;
+  esac
+}
+
+main "$@"

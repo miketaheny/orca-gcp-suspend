@@ -1,0 +1,25 @@
+# Credentials, keys, and local runtime configs
+*.json
+*.key
+*.pem
+*.p12
+config.env
+server.env
+client.env
+.env
+.env.*
+!*.env.example
+
+# Python bytecode and test caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+
+# OS and editor artifacts
+.DS_Store
+*.swp
+*.swo
+*~

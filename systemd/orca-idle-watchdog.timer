@@ -1,0 +1,12 @@
+[Unit]
+Description=Run Orca GCP VM Idle Watchdog every minute
+Documentation=https://github.com/miketaheny/orca-gcp-suspend
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=5s
+Unit=orca-idle-watchdog.service
+
+[Install]
+WantedBy=timers.target
